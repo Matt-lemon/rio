@@ -54,6 +54,18 @@ python -m pytest -q tests/test_execution_ipc.py::test_actual_process_death_retai
 
 This tests SIGKILL/recovery and no second dispatch in the mock backend. It does not demonstrate physical-device control or a global exactly-once guarantee.
 
+## Dike approval preview
+
+[Dike (디케)](docs/dike.md) lets an operator review requests from other Rio sessions, approve or deny a single action, and revoke narrowly scoped choices. The optional Linux preview needs GTK 3 and PyGObject in the system Python.
+
+```sh
+/usr/bin/python3 -I -B tools/rio-runtime/nas/themis-preview.py
+```
+
+The preview uses a temporary ledger and a simulated adapter. No device connection, account setup or service installation is required. The existing console and the historical `themis` module names remain available.
+
+Public replies omit personal forms of address by default. Set `identity.user_address` in a private identity file to opt in.
+
 ## Optional pinned Nix environment
 
 On `x86_64-linux` with Nix installed:

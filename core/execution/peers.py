@@ -53,9 +53,34 @@ def check_socket(path, owner):
         raise ValueError('PEER_SOCKET_UNSAFE')
 
 
-def peer_uid(connection):
+def peer_credentials(connection):
     if not hasattr(socket,'SO_PEERCRED'):raise ValueError('PEER_CREDENTIALS_REQUIRED')
-    return struct.unpack('3i',connection.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))[1]
+    return struct.unpack('3i',connection.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+
+
+def peer_uid(connection):
+    return peer_credentials(connection)[1]
+
+
+def admitted_peer(connection, owner):
+    """Only a kernel-authenticated peer may reach the request parser."""
+    pid, uid, _ = peer_credentials(connection)
+    if pid <= 0 or uid != owner:
+        return None
+    return pid, uid
+
+
+def foreground_terminal(pid):
+    """Require the authenticated peer's stdin to be its foreground terminal."""
+    try:
+        process = Path('/proc')/str(pid)
+        fields = (process/'stat').read_text().rsplit(')', 1)[1].split()
+        group, _, terminal, foreground = map(int, fields[2:6])
+        stdin = (process/'fd/0').stat()
+        return (terminal != 0 and group == foreground and stat.S_ISCHR(stdin.st_mode)
+                and stdin.st_rdev == (terminal & 0xffffffff))
+    except (OSError, ValueError, IndexError):
+        return False
 
 
 def grant_socket(path,uid):

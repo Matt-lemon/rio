@@ -23,8 +23,9 @@ from .types import encoded, source_revision
 
 
 class Application:
-    def __init__(self, store, task=None, suggestions=None):
+    def __init__(self, store, task=None, suggestions=None, *, wake_receipts=None):
         self.store = store
+        self.wake_receipts = wake_receipts
         self.task = task or Task(store)
         self.suggestions = suggestions or Suggestions(store)
         self.presence = {}
@@ -87,6 +88,8 @@ class Application:
         if op == 'task.submit':
             return self.task.submit(session, data['request'])
         if op == 'task.status':
+            if self.wake_receipts:
+                self.wake_receipts.poll(session, data.get('id'))
             return self.task.status(session, data.get('id'))
         if op in {'task.pause', 'task.resume', 'task.cancel'}:
             return getattr(self.task, op.split('.')[1])(session, data.get('id'))
@@ -96,6 +99,8 @@ class Application:
             after = data.get('after', 0)
             if type(after) is not int or after < 0:
                 raise ValueError('INVALID_CURSOR')
+            if self.wake_receipts:
+                self.wake_receipts.poll(session)
             return self.task.events(session, after)
         if op == 'tool.status':
             return self.task.runner.status(data['request_id'], session).public()

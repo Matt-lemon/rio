@@ -13,6 +13,7 @@ from .proactive import Suggestions
 from .service import Application,serve
 from .store import Store
 from .types import ToolResult,source_revision
+from .wake_receipts import WakeReceipts
 
 
 class RemoteCatalog(Catalog):
@@ -22,12 +23,20 @@ class RemoteCatalog(Catalog):
 
 
 class RemoteAdapters:
-    def __init__(self,peer,store):self.peer,self.store=peer,store
+    def __init__(self,peer,store,*,themis=False):
+        self.peer,self.store,self.themis=peer,store,themis
 
     def call_tracked(self,descriptor,args,key,browser,progress):
-        progress.attempted('OPERATOR_BRIDGE_IPC_BOUNDARY')
-        value=self.peer.request('call',session=browser.session_id,name=descriptor['name'],args=args,
-            revision=descriptor['revision'],request_id=key,original_request=progress.claim['completion'])
+        wake=self.themis and descriptor['name']=='pc.wake' and args=={}
+        progress.attempted('THEMIS_WAKE_IPC_BOUNDARY' if wake else 'OPERATOR_BRIDGE_IPC_BOUNDARY')
+        try:
+            value=self.peer.request('call',session=browser.session_id,name=descriptor['name'],args=args,
+                revision=descriptor['revision'],request_id=key,original_request=progress.claim['completion'])
+        except (OSError,ValueError) as error:
+            if not wake or (isinstance(error,ValueError) and str(error)!='RESPONSE_LIMIT'):
+                raise
+            return ToolResult('UNKNOWN','디케 응답이 끊겼어. 같은 요청의 기록만 확인하고 다시 보내지 않을게.',
+                              {'wake_receipt':True},key,code='WAKE_REPLY_MISSING')
         result=ToolResult.restore(value['result'])
         if result.request_id!=key:raise ValueError('RESULT_ID_MISMATCH')
         history=value.get('history') or {}
@@ -86,11 +95,15 @@ def main():
     bridge_health=wait_for_bridge(policy['bridge_socket'],policy['operator_uid'],source_revision())
     inspected['bridge_uid']=bridge_health['process_uid'];inspected['operator_context']=bridge_health['operator_context']
     store=Store(Path.home())
-    task=Task(store,catalog=RemoteCatalog(peer),adapters=RemoteAdapters(peer,store),
+    themis=bridge_health.get('themis_required') is True
+    task=Task(store,catalog=RemoteCatalog(peer),adapters=RemoteAdapters(peer,store,themis=themis),
         selector=lambda payload:peer.request('model.select',payload=payload),
         planner=lambda payload:peer.request('model.plan',payload=payload),
         responder=lambda session,request,results:peer.request('model.reply',session=session,request=request,results=results))
-    app=Application(store,task,RemoteSuggestions(store,peer))
+    receipts=None
+    if themis:
+        receipts=WakeReceipts(task,PeerClient(policy['bridge_socket'],policy['operator_uid'],timeout=.5))
+    app=Application(store,task,RemoteSuggestions(store,peer),wake_receipts=receipts)
     app.isolation_audit=inspected
     serve(store.root,policy['core_socket'],application=app,peer_uid=policy['operator_uid'])
 

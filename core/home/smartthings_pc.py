@@ -265,7 +265,8 @@ class PcController:
             return {**observation, "result": "ALREADY_REACHABLE", "commands_sent": 0}
         if observation["switch"] == "on":
             return {**observation, "result": "ON_NOT_REACHABLE", "commands_sent": 0}
-        if getattr(self.transport, "control_enabled", None) is False:
+        if (getattr(self.transport, "control_enabled", None) is False
+                and getattr(self.transport, "wake_armed", False) is not True):
             return {**observation, "result": "REJECTED", "code": "CLI_CONTROL_DISABLED", "commands_sent": 0}
         with WakeLedger(self.ledger_path) as ledger:
             key = ledger.reserve(self.binding["device_id"], request_key)
@@ -283,6 +284,9 @@ class PcController:
                 # A network/5xx/redirect/parser failure after dispatch has an
                 # unknown outcome. Never repeat a possibly delivered request.
                 code = str(error) if isinstance(error, PcError) else "UNEXPECTED_ERROR"
+                if code in {"PC_WAKE_SCOPE_CHANGED", "APPROVAL_EXPIRED"}:
+                    ledger.record(key, "REJECTED")
+                    return {**observation, "result": "REJECTED", "code": code, "commands_sent": 0}
                 rejected = code in {"HTTP_400", "HTTP_401", "HTTP_403", "HTTP_404", "HTTP_422", "HTTP_429"}
                 ledger.record(key, "REJECTED" if rejected else "UNKNOWN")
                 return {**observation, "result": "REJECTED" if rejected else "UNKNOWN",
@@ -318,12 +322,12 @@ class PcController:
                         "code": code, "commands_sent": 1}
 
 
-def controller_from_environment() -> PcController:
-    binding = load_binding(Path(os.getenv("RIO_PC_TARGET_FILE", str(Path.home() / ".config/rio/smartthings-pc.json"))))
+def pc_auth_provider():
+    """Resolve provider metadata without opening credentials or starting the CLI."""
     provider = os.getenv("RIO_PC_TRANSPORT")
     private_selection = Path.home() / ".config/rio/pc-auth-provider.json"
     selection = None
-    if provider is None and private_selection.exists():
+    if provider is None and (private_selection.exists() or private_selection.is_symlink()):
         try:
             selection = json.loads(read_private(private_selection))
         except (ValueError, UnicodeError):
@@ -336,8 +340,14 @@ def controller_from_environment() -> PcController:
                 not isinstance(selection["cli_sha256"], str)):
             raise PcError("INVALID_AUTH_PROVIDER")
         provider = "oauth-cli"
-    if provider is None:
-        provider = "pat"
+    if provider not in (None, "pat", "oauth-cli"):
+        raise PcError("INVALID_AUTH_PROVIDER")
+    return provider or "pat", selection
+
+
+def controller_from_environment() -> PcController:
+    binding = load_binding(Path(os.getenv("RIO_PC_TARGET_FILE", str(Path.home() / ".config/rio/smartthings-pc.json"))))
+    provider, selection = pc_auth_provider()
     if provider == "oauth-cli":
         from .smartthings_cli import OfficialCliTransport, from_environment
         if selection is not None:
@@ -351,12 +361,14 @@ def controller_from_environment() -> PcController:
     else:
         raise PcError("INVALID_AUTH_PROVIDER")
     ledger = Path(os.getenv("RIO_PC_WAKE_LEDGER", str(Path.home() / ".local/state/rio/pc-power/commands.sqlite3")))
-    return PcController(binding, transport, ledger)
+    controller = PcController(binding, transport, ledger)
+    controller.provider_metadata = (provider, selection)
+    return controller
 
 
 def parse_pc_request(text: str) -> str | None:
     text = re.sub(r"^(?:리오야|리오)[,，]?\s+", "", text.strip(), flags=re.I)
-    if re.fullmatch(r"(?:컴퓨터|pc)\s+켜\s*(?:줘|주세요)[.!]?", text, re.I) or text.lower() == "/pc on":
+    if re.fullmatch(r"(?:메인\s+)?(?:컴퓨터|pc)\s+켜\s*(?:줘|주세요)[.!]?", text, re.I) or text.lower() == "/pc on":
         return "on"
     if (re.fullmatch(r"(?:컴퓨터|pc)\s+꺼\s*(?:줘|주세요)[.!]?", text, re.I)
             or re.fullmatch(r"(?:컴퓨터|pc)\s+종료해\s*(?:줘|주세요)[.!]?", text, re.I)
@@ -386,6 +398,10 @@ def result_message(value: dict, action: str) -> str:
     if result in {"UNKNOWN", "PENDING_DO_NOT_RETRY"}:
         return "앞선 전원 요청의 결과가 아직 불확실해요. 중복 전송하지 않고 상태만 확인해 주세요."
     if result == "REJECTED":
+        if value.get("code") == "APPROVAL_EXPIRED":
+            return "상태를 확인하는 동안 승인이 만료돼 전원 명령은 보내지 않았어."
+        if value.get("code") == "PC_WAKE_SCOPE_CHANGED":
+            return "전송 전에 메인 PC 켜기 권한이나 대상이 바뀌었어. 전원 명령은 보내지 않았어."
         if value.get("code") == "CLI_CONTROL_DISABLED":
             return "공식 CLI 읽기 전용 모드여서 PC 전원 명령을 보내지 않았어요."
         return "스마트싱스가 전원 요청을 거부했어요. 인증과 제어 권한을 확인해 주세요."

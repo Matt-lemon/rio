@@ -136,7 +136,13 @@ class ToolRunner:
                            (row['task_id'], session, 'RESULT_RECONCILED', encoded({'request_id': request_id,
                             'previous_state': current['state'], 'previous_result': json.loads(current['result']) if current['result'] else None,
                             'result': result.public()}), self.store.clock()))
-                for phase in ('ACCEPTED', 'RESULT_CONFIRMED'):
+                # A definitive denial/expiry is a result, never a backend receipt.
+                # Keep existing receipts intact without synthesizing a second one.
+                phases = ['RESULT_CONFIRMED']
+                if (current['phase'] != 'ACCEPTED' and result.completed
+                        and result.evidence.get('commands_sent') != 0):
+                    phases.insert(0, 'ACCEPTED')
+                for phase in phases:
                     db.execute('INSERT INTO call_phases(call_id,phase,state,source,owner_token,fence,created) VALUES(?,?,?,?,?,?,?)',
                                (request_id, phase, result.status, 'EXISTING_ID_LOOKUP', self.store.executor_token or 0, 0, self.store.clock()))
                 db.execute("UPDATE calls SET state=?,result=?,phase='RESULT_CONFIRMED',updated=? WHERE id=?",

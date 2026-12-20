@@ -63,8 +63,10 @@ def speak(voice, text, *, presence, incoming, exit_requested, input_gate, interv
     return successful and not failed.is_set() and not exit_requested.is_set()
 
 
-def run(voice, *, client=None, read_input=None, one_shot=None):
+def run(voice, *, client=None, read_input=None, one_shot=None, approval_client=None, direct_wake=False):
     client = client or CoreClient()
+    from .themis_client import APPROVAL_COMMANDS, ApprovalConsole
+    approvals = ApprovalConsole(approval_client)
     ident, path = saved_session()
     opened = client.request('session.open', session=ident)
     session, cursor = opened['session'], opened['cursor']
@@ -115,7 +117,12 @@ def run(voice, *, client=None, read_input=None, one_shot=None):
                 parts = text.split(None, 1)
                 op, tail = parts[0], parts[1] if len(parts) > 1 else None
                 try:
-                    if op in {'/pause', '/resume', '/cancel'}:
+                    if one_shot is not None and op in APPROVAL_COMMANDS:
+                        print('[THEMIS] 승인은 대화형 운영자 입력에서만 처리해. 자동 승인하지 않을게.')
+                        return False
+                    if approvals.handle(text,session):
+                        pass
+                    elif op in {'/pause', '/resume', '/cancel'}:
                         result = client.request('task.' + op[1:], session=session, **({'id': tail} if tail else {}))
                         print('Rio:', result.get('answer') or result['state'], result['id'])
                         if op == '/resume' and result['state'] == 'QUEUED':
@@ -156,6 +163,8 @@ def run(voice, *, client=None, read_input=None, one_shot=None):
                     elif active and busy:
                         client.request('task.steer', session=session, id=active, request=text)
                         print('Rio: 수정 요청을 저장했어. 다음 도구 실행 전에 반영할게.')
+                    elif direct_wake and one_shot is None and approvals.direct_wake(text,session):
+                        pass
                     else:
                         task = client.request('task.submit', session=session, request=text)
                         active, busy = task['id'], True
@@ -184,6 +193,8 @@ def run(voice, *, client=None, read_input=None, one_shot=None):
                             if one_shot is not None:
                                 save_session(path, session, cursor)
                                 return payload['state'] == 'COMPLETED'
+                    elif event['kind'] == 'APPROVAL_RESULT':
+                        print('Rio: [메인 PC 켜기]', payload['message'])
                     elif event['kind'] == 'TASK_STOPPED':
                         print('Rio:', payload['message'])
                         if event['task_id'] == active:

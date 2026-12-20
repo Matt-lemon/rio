@@ -9,7 +9,7 @@ import socket
 import stat
 import time
 
-from .types import ToolResult, encoded, safe_text
+from .types import ToolResult, encoded, fingerprint, safe_text
 
 
 def registry_request(action, **arguments):
@@ -59,15 +59,18 @@ class Adapters:
         self.store = store
 
     def call_checked(self, descriptor, args, key, browser):
-        return self.call(descriptor['name'], args, key, browser, expected_hash=descriptor.get('package_hash'))
+        return self.call(descriptor['name'], args, key, browser, expected_hash=descriptor.get('package_hash'),
+                         expected_binding=descriptor.get('target_binding'))
 
     def call_tracked(self, descriptor, args, key, browser, progress):
         from .catalog import Catalog
         if Catalog.effect(descriptor, args) == 'read' or descriptor['name'].startswith('browser.'):
             progress.attempted('READ_OR_NAVIGATION_BOUNDARY')
-        return self.call(descriptor['name'], args, key, browser, expected_hash=descriptor.get('package_hash'), progress=progress)
+        return self.call(descriptor['name'], args, key, browser, expected_hash=descriptor.get('package_hash'),
+                         expected_binding=descriptor.get('target_binding'), progress=progress,
+                         power_tool=descriptor if 'power_route' in descriptor else None)
 
-    def call(self, name, args, key, browser, *, expected_hash=None, progress=None):
+    def call(self, name, args, key, browser, *, expected_hash=None, expected_binding=None, progress=None, power_tool=None):
         if name.startswith('registered.'):
             from .catalog import approved_generated
             if registry_request('capabilities').get('expected_hash') is not True:
@@ -184,15 +187,35 @@ class Adapters:
             return self.home(name, args, key, progress)
         if name in {'pc.status', 'pc.wake', 'pc.shutdown'}:
             from core.home.smartthings_pc import controller_from_environment, result_message
+            from .pc_power import arm_approved_wake, power_route
             controller = controller_from_environment()
+            if expected_binding is not None and fingerprint(controller.binding) != expected_binding:
+                return ToolResult('REJECTED', '등록된 PC 대상이 바뀌었어.', request_id=key, code='TOOL_REVISION_CHANGED')
             action = {'pc.status': 'status', 'pc.wake': 'on', 'pc.shutdown': 'off'}[name]
-            if progress and action != 'status':
+            route = power_tool['power_route'] if power_tool else None
+            metadata = getattr(controller, 'provider_metadata', None)
+            if route and power_route(name, expected_binding, metadata) != route:
+                return ToolResult('REJECTED', '메인 PC의 전송 설정이 바뀌어 전원 명령을 보내지 않았어.',
+                                  {'commands_sent': 0}, key, code='TOOL_REVISION_CHANGED')
+            if route and route['mode'] == 'themis-wake-only':
+                if args or not arm_approved_wake(controller, power_tool, self.store, key, progress):
+                    return ToolResult('REJECTED', '유효한 메인 PC 켜기 승인을 확인하지 못해 전송하지 않았어.',
+                                      {'commands_sent': 0}, key, code='PC_WAKE_SCOPE_CHANGED')
+            elif progress and action != 'status':
                 self.track_method(controller.transport, 'on' if action == 'on' else 'off', progress, 'PC_POWER_HTTP',
                                   lambda raw: isinstance(raw, dict) and len(raw.get('results', [])) == 1 and raw['results'][0].get('status') == 'ACCEPTED')
             raw = controller.observe() if action == 'status' else controller.wake(key) if action == 'on' else controller.shutdown(key)
             code = raw.get('result')
             state = 'OBSERVED' if action == 'status' or code in {'ALREADY_REACHABLE', 'OFF_NOT_REACHABLE'} else 'DISPATCHED' if code == 'ACCEPTED' else 'UNKNOWN' if code in {'UNKNOWN', 'PENDING_DO_NOT_RETRY'} else 'REJECTED'
-            return ToolResult(state, result_message(raw, action), raw, key, 'OBSERVED' if state == 'OBSERVED' else 'NONE', code)
+            message = result_message(raw, action)
+            if action == 'status' and getattr(controller.transport, 'control_enabled', None) is False:
+                mode = power_route('pc.wake', fingerprint(controller.binding), metadata)['mode']
+                raw['wake_policy'] = mode
+                message += {'themis-wake-only': ' 메인 PC 켜기만 디케 승인으로 요청할 수 있어.',
+                            'PC_TRANSPORT_UNAVAILABLE': ' 전원 명령 정책을 확인할 수 없어 전송을 차단했어.'
+                            }.get(mode, ' 현재 PC 연결은 읽기 전용이야. 전원 명령은 보낼 수 없어.')
+            return ToolResult(state, message, raw, key, 'OBSERVED' if state == 'OBSERVED' else 'NONE',
+                              raw.get('code', code) if code == 'REJECTED' else code)
         if name == 'dubbing.health':
             from rio_dubbing_client import DubbingClient
             from rio_dubbing_tools import _format_health
@@ -224,6 +247,25 @@ class Adapters:
                 message += '\n입력 규격: ' + safe_text(encoded(public[0].get('input_schema')), 2000)
             return ToolResult('OBSERVED', message if public else
                               '재사용할 등록 도구를 찾지 못했어. 필요한 기능과 검증 방법을 먼저 제안할게.', {'tools': public}, key, 'REGISTRY_METADATA')
+        if name == 'disk.status':
+            from shutil import disk_usage
+            values = {}
+            for path in ('/', '/srv'):
+                if Path(path).is_dir():
+                    usage = disk_usage(path)
+                    values[path] = {'total_bytes': usage.total, 'free_bytes': usage.free}
+            message = ' · '.join(f'{path} 여유 {row["free_bytes"] / 2**30:.1f} GiB' for path, row in values.items())
+            return ToolResult('OBSERVED', message, values, key, 'OBSERVED')
+        if name == 'service.status':
+            import subprocess
+            from .themis_policy import SERVICE_TARGETS
+            unit, user = SERVICE_TARGETS[args['service']]
+            cmd = ['/usr/bin/systemctl', *(['--user'] if user else []), 'is-active', '--', unit]
+            state = subprocess.run(cmd, capture_output=True, text=True, timeout=3).stdout.strip()
+            if state not in {'active', 'inactive', 'activating', 'deactivating', 'failed', 'reloading', 'maintenance'}:
+                return ToolResult('UNAVAILABLE', '서비스 상태를 확인하지 못했어.', request_id=key)
+            return ToolResult('OBSERVED', f'{args["service"]} 서비스 상태는 {state}야.',
+                              {'service': args['service'], 'state': state}, key, 'OBSERVED')
         if name == 'core.status':
             return ToolResult('OBSERVED', '리오 실행 코어가 응답하고 있어.',
                               {'persistent_tasks': True, 'max_calls': 8, 'max_seconds': 300,

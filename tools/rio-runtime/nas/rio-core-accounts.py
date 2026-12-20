@@ -109,6 +109,36 @@ def operator_python(code,*,release=PROJECT,data=None):
     return as_operator(['/usr/bin/env','PYTHONPATH='+str(release),'/usr/bin/python3','-c',code],input=data,cwd=release)
 
 
+class DeploymentProbeError(ValueError):
+    def __init__(self, diagnostic):
+        self.diagnostic=diagnostic
+        super().__init__(diagnostic['check']+'_FAILED: '+diagnostic['stage']+' / '+diagnostic['code'])
+
+
+def operator_probe(check,code,*,release,backup=None):
+    """Keep private subprocess evidence; expose only bounded diagnostic codes."""
+    try:return json.loads(operator_python(code,release=release).stdout)
+    except subprocess.CalledProcessError as error:
+        diagnostic={'check':check,'stage':'UNKNOWN','code':'SUBPROCESS_FAILED','returncode':error.returncode}
+        stderr=error.stderr or b'';stdout=error.stdout or b''
+        if isinstance(stderr,str):stderr=stderr.encode()
+        if isinstance(stdout,str):stdout=stdout.encode()
+        for line in stderr.decode(errors='replace').splitlines():
+            if not line.startswith('RIO_DEPLOY_PROBE '):continue
+            try:row=json.loads(line.removeprefix('RIO_DEPLOY_PROBE '))
+            except ValueError:continue
+            if not isinstance(row,dict):continue
+            for key in ('stage','code','state'):
+                value=row.get(key)
+                if isinstance(value,str) and re.fullmatch('[A-Z_]{1,80}',value):diagnostic[key]=value
+        if backup is None:
+            backup=ROOT_STATE/('probe-'+str(time.time_ns()));backup.mkdir(mode=0o700)
+        root_file(backup/(check.lower()+'-stdout.txt'),stdout,0o600)
+        root_file(backup/(check.lower()+'-stderr.txt'),stderr,0o600)
+        diagnostic['evidence_directory']=str(backup)
+        raise DeploymentProbeError(diagnostic) from None
+
+
 def inspect_core_account(core,release):
     inspected=run(['/usr/sbin/runuser','-u',CORE,'--','/usr/bin/env','-i','HOME='+core.pw_dir,'USER='+CORE,
                    'PATH=/usr/bin:/bin','PYTHONDONTWRITEBYTECODE=1','/usr/bin/python3','-s','-m','core.execution.isolation_audit'],cwd=release)
@@ -118,6 +148,34 @@ def inspect_core_account(core,release):
     return value
 
 
+def check_approval_queue(db):
+    """Never strand an unexpired review or silently change a remembered choice."""
+    tables={row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {'themis_intents','themis_rules'} <= tables:
+        raise ValueError('THEMIS_LEDGER_REQUIRED')
+    if db.execute("SELECT 1 FROM themis_intents WHERE state='PENDING' AND expires>? LIMIT 1",
+                  (time.time(),)).fetchone():
+        raise ValueError('WAIT_FOR_THEMIS_REVIEW')
+    for table in ('themis_rules','themis_denials'):
+        if table in tables and db.execute(f'SELECT 1 FROM {table} WHERE revoked IS NULL LIMIT 1').fetchone():
+            raise ValueError('REVIEW_REMEMBERED_CHOICES_FIRST')
+
+
+def check_switch_snapshots(core_db,bridge_db):
+    """Check both stopped ledgers again, including on interrupted activation."""
+    for path in (core_db,bridge_db):
+        db=sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)
+        try:
+            if db.execute('PRAGMA quick_check').fetchall()!=[('ok',)]:
+                raise ValueError('INVALID_UPGRADE_SNAPSHOT')
+            if db.execute("SELECT 1 FROM calls WHERE state='IN_FLIGHT' LIMIT 1").fetchone():
+                raise ValueError('WAIT_FOR_DISPATCH')
+            if path==bridge_db:check_approval_queue(db)
+            elif db.execute("SELECT 1 FROM tasks WHERE state IN ('QUEUED','RUNNING') LIMIT 1").fetchone():
+                raise ValueError('WAIT_FOR_ACTIVE_TASKS')
+        finally:db.close()
+
+
 def idle_check():
     op=pwd.getpwnam(OPERATOR)
     for path in Path('/proc').iterdir():
@@ -125,28 +183,48 @@ def idle_check():
         try:
             if path.stat().st_uid!=op.pw_uid:continue
             args=(path/'cmdline').read_bytes().split(b'\0')
-            if b'--core' in args and any(a==b'main.py' or a.endswith(b'/main.py') for a in args):
+            if ((b'--core' in args and any(a==b'main.py' or a.endswith(b'/main.py') for a in args))
+                    or ((b'console' in args or b'gui' in args) and any(a.endswith(b'/rio-themis.py') for a in args))):
                 raise ValueError('CLOSE_CORE_CLIENT_FIRST')
         except (FileNotFoundError,PermissionError):continue
     marker=ROOT_STATE/'current.json'
-    isolated=marker.exists() and json.loads(marker.read_text()).get('status') in {'ISOLATED_CORE_ACTIVE','UPGRADE_RECOVERY_REQUIRED'}
+    record=json.loads(marker.read_text()) if marker.exists() else {}
+    isolated=record.get('status') in {'ISOLATED_CORE_ACTIVE','UPGRADE_RECOVERY_REQUIRED'}
     path=Path('/var/lib/rio-core/core.sqlite3') if isolated else Path(op.pw_dir)/'.local/state/rio/core/core.sqlite3'
     db=sqlite3.connect('file:'+str(path)+'?mode=ro',uri=True)
     try:
         if db.execute("SELECT COUNT(*) FROM tasks WHERE state IN ('QUEUED','RUNNING')").fetchone()[0]:raise ValueError('WAIT_FOR_ACTIVE_TASKS')
         if db.execute("SELECT COUNT(*) FROM calls WHERE state='IN_FLIGHT'").fetchone()[0]:raise ValueError('WAIT_FOR_DISPATCH')
     finally:db.close()
+    bridge=Path(op.pw_dir)/'.local/state/rio/execution-bridge/core.sqlite3'
+    guarded=record.get('themis_required') and record.get('status')=='ISOLATED_CORE_ACTIVE'
+    if guarded and not bridge.is_file():raise ValueError('THEMIS_LEDGER_REQUIRED')
+    if isolated and bridge.exists():
+        db=sqlite3.connect('file:'+str(bridge)+'?mode=ro',uri=True)
+        try:
+            if db.execute("SELECT COUNT(*) FROM calls WHERE state='IN_FLIGHT'").fetchone()[0]:raise ValueError('WAIT_FOR_BRIDGE_DISPATCH')
+            if guarded:check_approval_queue(db)
+        finally:db.close()
 
 
-def source_release(commit):
+def source_release(commit, source_project=None):
+    source = PROJECT if source_project is None else Path(source_project).resolve()
+    if source_project is not None:
+        # Alternate checkout must belong to this same repository; policy and
+        # operator configuration still refer to the original PROJECT.
+        def common(path):
+            raw=as_operator(['/usr/bin/git','-C',str(path),'rev-parse','--path-format=absolute','--git-common-dir']).stdout.decode().strip()
+            return Path(raw).resolve()
+        if not source.is_absolute() or common(source)!=common(PROJECT):
+            raise ValueError('SOURCE_MUST_BE_SAME_REPOSITORY_WORKTREE')
     if not re.fullmatch('[0-9a-f]{40}',commit):raise ValueError('FULL_REVIEWED_COMMIT_REQUIRED')
-    head=as_operator(['/usr/bin/git','-C',str(PROJECT),'rev-parse','HEAD']).stdout.decode().strip()
+    head=as_operator(['/usr/bin/git','-C',str(source),'rev-parse','HEAD']).stdout.decode().strip()
     if head!=commit:raise ValueError('REVIEWED_COMMIT_CHANGED')
-    files=as_operator(['/usr/bin/git','-C',str(PROJECT),'ls-tree','-r','--name-only',commit]).stdout.decode().splitlines()
-    files=[p for p in files if (p.startswith('core/') and p.endswith('.py')) or ('/' not in p and p.endswith('.py')) or p in ('config/identity.yaml','config/identity.nas.yaml')]
-    changed=as_operator(['/usr/bin/git','-C',str(PROJECT),'diff','--name-only',commit,'--',*files]).stdout
+    files=as_operator(['/usr/bin/git','-C',str(source),'ls-tree','-r','--name-only',commit]).stdout.decode().splitlines()
+    files=[p for p in files if (p.startswith('core/') and p.endswith('.py')) or ('/' not in p and p.endswith('.py')) or p in ('config/identity.yaml','config/identity.nas.yaml','tools/rio-runtime/nas/rio-themis.py','tools/rio-runtime/nas/rio-core-accounts.py')]
+    changed=as_operator(['/usr/bin/git','-C',str(source),'diff','--name-only',commit,'--',*files]).stdout
     if changed.strip():raise ValueError('REVIEWED_CORE_SOURCE_CHANGED')
-    data=as_operator(['/usr/bin/git','-C',str(PROJECT),'archive','--format=tar',commit,'--',*files]).stdout
+    data=as_operator(['/usr/bin/git','-C',str(source),'archive','--format=tar',commit,'--',*files]).stdout
     if len(data)>32*1024*1024:raise ValueError('SOURCE_LIMIT')
     parent=root_directory('/opt/rio-core');releases=root_directory(parent/'releases')
     target=releases/commit
@@ -165,7 +243,7 @@ def source_release(commit):
     return target
 
 
-def units(release,op,core):
+def units(release,op,core,*,themis=False):
     bridge=f'''[Unit]
 Description=Rio operator adapters and model bridge (no generic shell/Builder RPC)
 After=network.target
@@ -229,43 +307,193 @@ TimeoutStopSec=10
 [Install]
 WantedBy=multi-user.target
 '''
+    if themis:
+        bridge=bridge.replace('ExecStart=/usr/bin/python3 -m core.execution.bridge',
+            'ExecStart=/usr/bin/python3 '+str(release/'tools/rio-runtime/nas/rio-themis.py')+' bridge')
     return {BRIDGE_UNIT:bridge,CORE_UNIT:isolated}
+
+
+ACTIVE_CONTEXT=r'''
+import json,re,sys
+from core.execution.client import CoreClient
+from core.execution.types import source_revision
+
+try:
+ h=CoreClient('/run/rio-execution-core/service.sock').request('health')
+ if (h.get('ready') is not True or h.get('source_revision')!=source_revision()
+     or h.get('docker_socket_access') is not False):
+  raise ValueError('ACTIVE_CORE_HEALTH_MISMATCH')
+ audit=h['isolation_audit']
+ ctx=audit['operator_context']
+ def digest(x):
+  return isinstance(x,str) and re.fullmatch('[a-f0-9]{64}',x) is not None
+ if (audit.get('docker_connect')!='DENIED' or not isinstance(ctx,dict)
+     or set(ctx)!={'identity','model','memory'} or not digest(ctx['model'])
+     or not digest(ctx['memory']) or (ctx['identity'] is not None and not digest(ctx['identity']))):
+  raise ValueError('ACTIVE_CORE_CONTEXT_INVALID')
+ print(json.dumps({'process_uid':h['process_uid'],'operator_context':ctx}))
+except Exception as exc:
+ code=str(exc)
+ if code not in {'ACTIVE_CORE_HEALTH_MISMATCH','ACTIVE_CORE_CONTEXT_INVALID'}:
+  code='ACTIVE_CORE_CONTEXT_UNAVAILABLE'
+ print('RIO_DEPLOY_PROBE '+json.dumps({'stage':'ACTIVE_CORE_HEALTH','code':code}),file=sys.stderr)
+ raise
+'''
+
+REGISTRY_PREFLIGHT=r'''
+import json,os,sys
+from pathlib import Path
+from core.execution.adapters import registry_request
+from core.execution.catalog import approved_generated
+from core.execution.client import CoreClient
+stage='REGISTRY_SOCKET'
+try:
+ os.environ['RIO_TOOLS_SOCKET']=str(Path.home()/'.local/state/rio/tools-llm-20261014/service.sock')
+ caps=registry_request('capabilities')
+ if caps.get('expected_hash') is not True:raise ValueError('REGISTRY_HASH_PINNING_REQUIRED')
+ stage='REGISTRY_APPROVED_SRT'
+ item=registry_request('describe',name='srt_inspect')
+ if not approved_generated(item):raise ValueError('APPROVED_SRT_REQUIRED')
+ if item['hash']!='dc42b1830aec8838a7e111e7219c1b223b835a14d4ff728a3541cdce0d0a8e15':raise ValueError('SRT_PACKAGE_CHANGED')
+ if item['contract'].get('image_id')!='sha256:55054f75a10b9d3cb7ab56a4fd38ddcbb3f72361eaea6414a8fe33db8dabdc08':raise ValueError('SRT_IMAGE_CHANGED')
+ stage='CORE_REGISTRY_CATALOG'
+ descriptor=CoreClient('/run/rio-execution-core/service.sock').request('catalog.describe',name='registered.srt_inspect')
+ if not descriptor or descriptor.get('package_hash')!=item['hash']:raise ValueError('CORE_SRT_CATALOG_UNAVAILABLE')
+ print(json.dumps({'approved_srt_ready':True,'package_hash':item['hash'],'image_id':item['contract']['image_id']}))
+except Exception as error:
+ code=str(error) if isinstance(error,ValueError) and str(error).isupper() and str(error).replace('_','').isalpha() else 'REGISTRY_UNAVAILABLE' if isinstance(error,OSError) else 'PREFLIGHT_FAILED'
+ print('RIO_DEPLOY_PROBE '+json.dumps({'stage':stage,'code':code}),file=sys.stderr,flush=True)
+ raise
+'''
 
 
 SMOKE=r'''
 from core.execution.client import CoreClient
 from core.execution.types import source_revision
-import json,time
+import json,time,sys
+
+def stage(name,**details):
+ print('RIO_DEPLOY_PROBE '+json.dumps({'stage':name,**details}),file=sys.stderr,flush=True)
+stage('HEALTH')
 c=CoreClient('/run/rio-execution-core/service.sock')
 end=time.monotonic()+25
 while True:
- try:h=c.request('health');assert h['ready'];break
+ try:
+  h=c.request('health')
+  if h['ready']:break
  except (OSError,ValueError):
   if time.monotonic()>end:raise
-  time.sleep(.2)
+ if time.monotonic()>end:raise RuntimeError('CORE_NOT_READY')
+ time.sleep(.2)
+stage('ACCOUNT_BOUNDARY')
 assert not h['docker_socket_access'] and h['isolation_audit']['docker_connect']!='ALLOWED'
 assert h['source_revision']==source_revision()
+stage('SRT_CATALOG')
+descriptor=c.request('catalog.describe',name='registered.srt_inspect')
+assert descriptor and descriptor.get('package_hash')=='dc42b1830aec8838a7e111e7219c1b223b835a14d4ff728a3541cdce0d0a8e15'
 s=c.request('session.open')['session']
 out={'health':h,'tasks':[]}
-for request in ('/core status','/tools call srt_inspect '+json.dumps({'text':'1\n00:00:00,000 --> 00:00:01,000\nHello Rio\n'})):
+for label,request in (('CORE_STATUS','/core status'),('SRT_EXECUTION','/tools call srt_inspect '+json.dumps({'text':'1\n00:00:00,000 --> 00:00:01,000\nHello Rio\n'}))):
+ stage(label)
  t=c.request('task.submit',session=s,request=request);deadline=time.monotonic()+35
  while True:
   value=c.request('task.status',session=s,id=t['id'])
   if value['state'] not in ('QUEUED','RUNNING'):break
   if time.monotonic()>deadline:raise RuntimeError('SMOKE_TASK_TIMEOUT')
   time.sleep(.2)
- assert value['state']=='COMPLETED',value['state']
+ stage(label,state=value['state'])
+ if value['state']!='COMPLETED':
+  events=c.request('task.events',session=s,after=0)
+  for event in events:
+   if event.get('task_id')==t['id'] and event.get('kind')=='EXECUTION_BLOCKED':stage(label,state=value['state'],code=event['payload'].get('code','EXECUTION_BLOCKED'))
+  raise RuntimeError('SMOKE_TASK_NOT_COMPLETED')
  out['tasks'].append({'id':t['id'],'state':value['state']})
+stage('SRT_EVIDENCE')
 events=c.request('task.events',session=s,after=0)
 for e in events:
  if e['kind']=='TOOL_RESULT' and e['payload']['name']=='registered.srt_inspect':
   r=e['payload']['result'];assert r['confirmation']=='VALIDATED_OUTPUT'
   assert r['evidence']['package_hash']=='dc42b1830aec8838a7e111e7219c1b223b835a14d4ff728a3541cdce0d0a8e15'
   assert r['evidence']['output']['image_id']=='sha256:55054f75a10b9d3cb7ab56a4fd38ddcbb3f72361eaea6414a8fe33db8dabdc08'
+  assert r['evidence']['output']['result']=={'segments':1,'valid_segments':1,'total_duration_ms':1000,'timeline_duration_ms':1000,'invalid_times':[],'overlap_count':0}
   out['srt']=r
 assert 'srt' in out
 print(json.dumps(out))
 '''
+
+
+THEMIS_SMOKE=r'''
+import json,time
+from core.execution.client import CoreClient
+from core.execution.themis_client import ApprovalClient
+from core.execution.types import source_revision
+c=CoreClient('/run/rio-execution-core/service.sock');end=time.monotonic()+25
+while True:
+ try:
+  h=c.request('health')
+  if h['ready']:break
+ except (OSError,ValueError):
+  if time.monotonic()>end:raise
+ if time.monotonic()>end:raise ValueError('THEMIS_CORE_NOT_READY')
+ time.sleep(.2)
+assert not h['docker_socket_access'] and h['isolation_audit']['docker_connect']=='DENIED'
+assert h['source_revision']==source_revision()
+a=ApprovalClient();private=a.request('health')
+assert private['themis_required'] is True and private['source_revision']==source_revision()
+s=c.request('session.open')['session'];out={'health':h,'approval_health':private,'tasks':[]}
+for request,expected in (('/core status','COMPLETED'),('/tools call srt_inspect '+json.dumps({'text':'1\n00:00:00,000 --> 00:00:01,000\nThemis deployment probe\n'}),'UNKNOWN')):
+ t=c.request('task.submit',session=s,request=request);end=time.monotonic()+35
+ while True:
+  value=c.request('task.status',session=s,id=t['id'])
+  if value['state'] not in ('QUEUED','RUNNING'):break
+  if time.monotonic()>end:raise ValueError('THEMIS_SMOKE_TIMEOUT')
+  time.sleep(.2)
+ assert value['state']==expected
+ out['tasks'].append({'id':t['id'],'state':value['state']})
+events=c.request('task.events',session=s,after=0)
+results=[e['payload']['result'] for e in events if e['kind']=='TOOL_RESULT' and e['payload']['name']=='registered.srt_inspect']
+assert len(results)==1 and results[0]['code']=='USER_APPROVAL_REQUIRED' and results[0]['evidence']['commands_sent']==0
+key=results[0]['request_id'];pending=a.request('pending',session=s)
+assert any(r['request_id']==key and r['canonical']['name']=='registered.srt_inspect' for r in pending)
+denied=a.request('deny',session=s,request_id=key)
+assert denied['status']=='REJECTED' and denied['evidence']['commands_sent']==0
+reconciled=c.request('tool.status',session=s,request_id=key)
+assert reconciled['status']=='REJECTED' and reconciled['evidence']['commands_sent']==0
+c.request('task.cancel',session=s,id=t['id'])
+out.update(session=s,request_id=key,denied=denied,real_device_commands=0,approved_compute_commands=0)
+print(json.dumps(out))
+'''
+
+
+def frontend_path(op):return Path(op.pw_dir)/'.local/bin/rio-main'
+
+
+def frontend_bytes(release):
+    return ('#!/bin/sh\nexec /usr/bin/python3 '+str(release/'tools/rio-runtime/nas/rio-themis.py')+' console "$@"\n').encode()
+
+
+def read_frontend(op):
+    path=frontend_path(op);info=path.lstat()
+    if stat.S_ISLNK(info.st_mode):
+        target=PROJECT/'tools/rio-runtime/nas/rio-main-client.py'
+        if info.st_uid!=op.pw_uid or os.readlink(path)!=str(target):raise ValueError('UNSAFE_OPERATOR_FRONTEND')
+        path=target;info=path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid not in (0,op.pw_uid) or info.st_mode&0o022:
+        raise ValueError('UNSAFE_OPERATOR_FRONTEND')
+    return path.read_bytes()
+
+
+def replace_frontend(op,data):
+    read_frontend(op);path=frontend_path(op)
+    temporary=path.with_name('.rio-main-themis')
+    root_file(temporary,data,0o755);os.replace(temporary,path)
+
+
+def check_themis_release(release):
+    if not re.fullmatch('/opt/rio-core/releases/[a-f0-9]{40}',str(release)):raise ValueError('IMMUTABLE_RELEASE_REQUIRED')
+    entry=release/'tools/rio-runtime/nas/rio-themis.py'
+    read_root_file(entry)
+    as_operator(['/usr/bin/python3',str(entry),'check'])
 
 
 def save_operator_report(value):
@@ -291,6 +519,7 @@ os.replace(name,p)
 
 
 def rollback(marker,*,live=None):
+    if marker.get('themis_required'):raise ValueError('THEMIS_LEGACY_ROLLBACK_FORBIDDEN')
     op=pwd.getpwnam(OPERATOR);backup=Path(marker['backup']);release=Path(marker['release'])
     # Preserve the newest Core history; never restore an old pre-effect database.
     for name in (CORE_UNIT,BRIDGE_UNIT):
@@ -373,10 +602,66 @@ def install(commit):
         raise
 
 
-def upgrade(commit):
+RESTORE_HEALTH=r'''
+import json,time
+from core.execution.client import CoreClient
+from core.execution.themis_client import ApprovalClient
+from core.execution.types import source_revision
+deadline=time.monotonic()+25
+while True:
+ try:
+  h=CoreClient('/run/rio-execution-core/service.sock').request('health')
+  a=ApprovalClient().request('health')
+  if h['ready']:break
+ except (OSError,ValueError):pass
+ if time.monotonic()>deadline:raise ValueError('RESTORED_PAIR_NOT_READY')
+ time.sleep(.2)
+if (h['source_revision']!=source_revision() or a['source_revision']!=h['source_revision']
+    or a['themis_required'] is not True or h['docker_socket_access'] is not False
+    or h['isolation_audit']['docker_connect']!='DENIED'):
+ raise ValueError('RESTORED_PAIR_MISMATCH')
+print(json.dumps({'process_uid':h['process_uid'],'operator_context':h['isolation_audit']['operator_context']}))
+'''
+
+
+def previous_themis_release(marker,commit,op,core,policy):
+    """Only the immediately preceding protected pair, never legacy or a DB restore."""
+    last=marker.get('last_upgrade',{})
+    if last.get('status')=='PREVIOUS_RELEASE_RESTORED_LATEST_HISTORY_PRESERVED':
+        last=marker.get('last_applied_switch',{})
+    if (marker.get('themis_required') is not True or last.get('themis_required') is not True
+            or last.get('status') not in ('APPLIED','RECOVERED_THEMIS_LATEST_HISTORY_PRESERVED')
+            or last.get('commit')!=marker['commit'] or last.get('release')!=marker['release']
+            or not re.fullmatch('[0-9a-f]{40}',commit) or last.get('previous_commit')!=commit):
+        raise ValueError('THEMIS_PREVIOUS_RELEASE_REQUIRED')
+    backup=Path(last['backup'])
+    if (backup.parent!=BACKUPS or not re.fullmatch('upgrade-[0-9]+',backup.name)
+            or backup.resolve(strict=True)!=backup):
+        raise ValueError('THEMIS_BACKUP_CHANGED')
+    for directory in (BACKUPS,backup):
+        if not directory.is_dir():raise ValueError('THEMIS_BACKUP_CHANGED')
+        root_directory(directory)
+    before=json.loads(read_root_file(backup/'marker-before.json'))
+    release=Path(before['release'])
+    if (before.get('themis_required') is not True or before.get('status')!='ISOLATED_CORE_ACTIVE'
+            or before['commit']!=commit or release.name!=commit
+            or (before['core_uid'],before['operator_uid'])!=(core.pw_uid,op.pw_uid)
+            or json.loads(read_root_file(backup/'peers-before.json'))!={**policy,'release':str(release)}
+            or read_root_file(backup/'rio-main-before')!=frontend_bytes(release)
+            or any(read_root_file(backup/name)!=text.encode()
+                   for name,text in units(release,op,core,themis=True).items())):
+        raise ValueError('THEMIS_PREVIOUS_INSTALL_CHANGED')
+    check_themis_release(release)
+    if json.loads(read_root_file(release/'RELEASE.json'))['commit']!=commit:
+        raise ValueError('THEMIS_RELEASE_CHANGED')
+    return release
+
+
+def upgrade(commit, source_project=None, *, themis=False, previous=False):
     """Replace only isolated code/units; never restore pre-effect databases."""
     marker=json.loads(read_root_file(ROOT_STATE/'current.json'))
     if marker.get('status')!='ISOLATED_CORE_ACTIVE':raise ValueError('ACTIVE_ISOLATED_CORE_REQUIRED')
+    themis=themis or marker.get('themis_required',False)
     if commit==marker.get('commit'):raise ValueError('REVIEWED_COMMIT_ALREADY_ACTIVE')
     idle_check()
     op=pwd.getpwnam(OPERATOR);core=pwd.getpwnam(CORE)
@@ -393,18 +678,43 @@ def upgrade(commit):
     if (policy['release']!=marker['release'] or policy['core_uid']!=core.pw_uid
             or policy['operator_uid']!=op.pw_uid or policy['operator_project']!=str(PROJECT)):
         raise ValueError('INSTALLED_POLICY_CHANGED')
-    context=json.loads(operator_python('from core.execution.bridge import operator_context;import json;print(json.dumps(operator_context()))').stdout)
+    # Read-only gate before release creation, backups or service interruption.
+    active_release=Path(marker['release'])
+    operator_probe('REGISTRY_PREFLIGHT',REGISTRY_PREFLIGHT,release=active_release)
+    # Use the running Bridge's effective settings, including systemd drop-ins.
+    # A standalone process reading .env does not see those overrides.
+    baseline=operator_probe('ACTIVE_CONTEXT',ACTIVE_CONTEXT,release=active_release)
+    if baseline['process_uid']!=core.pw_uid:
+        raise ValueError('ACTIVE_CORE_UID_MISMATCH')
+    context=baseline['operator_context']
     before={name:read_root_file(SYSTEM_UNITS/name) for name in (CORE_UNIT,BRIDGE_UNIT)}
     old_policy=read_root_file(POLICY)
-    release=source_release(commit)
+    if previous:
+        if source_project is not None:raise ValueError('THEMIS_PREVIOUS_RELEASE_REQUIRED')
+        release=previous_themis_release(marker,commit,op,core,policy)
+    else:
+        release=source_release(commit) if source_project is None else source_release(commit, source_project)
+    if themis and not (release/'tools/rio-runtime/nas/rio-themis.py').is_file():raise ValueError('THEMIS_ENTRY_REQUIRED')
+    if themis and not previous:check_themis_release(release)
     account_audit=inspect_core_account(core,release)
     root_directory(BACKUPS,0o700)
     backup=BACKUPS/('upgrade-'+str(time.time_ns()));backup.mkdir(mode=0o700)
     for name,data in before.items():root_file(backup/name,data,0o600)
     root_file(backup/'peers-before.json',old_policy,0o600)
     root_file(backup/'marker-before.json',json.dumps(marker).encode(),0o600)
+    old_frontend=read_frontend(op) if themis else None
+    if marker.get('themis_required'):
+        expected=units(Path(marker['release']),op,core,themis=True)
+        if any(before[n]!=s.encode() for n,s in expected.items()) or old_frontend!=frontend_bytes(Path(marker['release'])):
+            raise ValueError('THEMIS_INSTALLED_ENTRY_CHANGED')
+    if themis:
+        root_file(backup/'rio-main-before',old_frontend,0o600)
+        path=frontend_path(op)
+        root_file(backup/'rio-main-link-before.json',json.dumps({'symlink_target':os.readlink(path) if path.is_symlink() else None}).encode(),0o600)
     attempt={'status':'PREPARED','commit':commit,'previous_commit':marker['commit'],
-             'release':str(release),'backup':str(backup),'database_restore':False}
+             'operation':'THEMIS_ROLLBACK' if previous else 'UPGRADE',
+             'release':str(release),'backup':str(backup),'database_restore':False,'themis_required':themis,
+             'operator_context_before':context}
     def journal(status):
         attempt['status']=status
         root_file(backup/'upgrade.json',json.dumps(attempt).encode(),0o600)
@@ -412,52 +722,118 @@ def upgrade(commit):
     stopped=False
     try:
         idle_check()
+        if themis:
+            root_file(ROOT_STATE/'current.json',json.dumps({**marker,'status':'UPGRADE_RECOVERY_REQUIRED',
+                      'themis_required':True,'last_upgrade':dict(attempt)}).encode(),0o600)
         stopped=True
         system_unit('stop',CORE_UNIT,BRIDGE_UNIT)
         snapshot_database(Path(core.pw_dir)/'core.sqlite3',backup/'before-core.sqlite3',0,0)
         snapshot_database(Path(op.pw_dir)/'.local/state/rio/execution-bridge/core.sqlite3',backup/'before-bridge.sqlite3',0,0)
         journal('STOPPED_HISTORY_BACKED_UP')
+        if marker.get('themis_required'):
+            check_switch_snapshots(backup/'before-core.sqlite3',backup/'before-bridge.sqlite3')
         root_file(POLICY,json.dumps({**policy,'release':str(release)}).encode())
-        for name,text in units(release,op,core).items():root_file(SYSTEM_UNITS/name,text.encode())
+        selected_units=units(release,op,core,themis=True) if themis else units(release,op,core)
+        for name,text in selected_units.items():root_file(SYSTEM_UNITS/name,text.encode())
+        if themis:replace_frontend(op,frontend_bytes(release))
         system_unit('daemon-reload');system_unit('start',BRIDGE_UNIT,CORE_UNIT)
-        result=json.loads(operator_python(SMOKE,release=release).stdout)
+        result=operator_probe('CORE_SMOKE',THEMIS_SMOKE if themis else SMOKE,release=release,backup=backup)
         if (result['health']['process_uid']!=core.pw_uid
                 or result['health']['isolation_audit']['operator_context']!=context):
             raise ValueError('UPGRADE_CONTEXT_MISMATCH')
         updated={**marker,'commit':commit,'release':str(release),'smoke':result,
                  'account_audit':account_audit,'operator_context_before':context,
-                 'last_upgrade':{**attempt,'status':'APPLIED'}}
+                 'themis_required':themis,'last_upgrade':{**attempt,'status':'APPLIED'}}
         # Keep the original migration backup: --rollback still exports the
         # newest isolated DB before returning to the legacy user Core.
         root_file(ROOT_STATE/'current.json',json.dumps(updated).encode(),0o600)
         save_operator_report(updated);journal('APPLIED')
-        print(json.dumps({'status':'ISOLATED_CORE_UPGRADED','commit':commit,'history_preserved':True}))
-    except BaseException:
+        print(json.dumps({'status':'THEMIS_PREVIOUS_RESTORED' if previous else 'ISOLATED_CORE_UPGRADED',
+                          'commit':commit,'history_preserved':True}))
+    except BaseException as error:
+        if isinstance(error,DeploymentProbeError):attempt['failure']=error.diagnostic
         if stopped:
             try:
                 system_unit('stop',CORE_UNIT,BRIDGE_UNIT)
+                if themis and not marker.get('themis_required'):
+                    raise ValueError('THEMIS_STOPPED_NO_LEGACY_DOWNGRADE')
                 root_file(POLICY,old_policy)
                 for name,data in before.items():root_file(SYSTEM_UNITS/name,data)
+                if themis:replace_frontend(op,old_frontend)
                 system_unit('daemon-reload');system_unit('start',BRIDGE_UNIT,CORE_UNIT)
+                if marker.get('themis_required'):
+                    restored_health=operator_probe('RESTORE_HEALTH',RESTORE_HEALTH,release=active_release,backup=backup)
+                    if restored_health!={'process_uid':core.pw_uid,'operator_context':context}:
+                        raise ValueError('RESTORED_CONTEXT_MISMATCH')
                 journal('PREVIOUS_RELEASE_RESTORED_LATEST_HISTORY_PRESERVED')
                 restored={**marker,'last_upgrade':dict(attempt)}
+                prior=marker.get('last_upgrade',{})
+                if marker.get('themis_required') and prior.get('status') in ('APPLIED','RECOVERED_THEMIS_LATEST_HISTORY_PRESERVED'):
+                    restored['last_applied_switch']=prior
                 root_file(ROOT_STATE/'current.json',json.dumps(restored).encode(),0o600)
                 save_operator_report(restored)
             except BaseException:
                 journal('RECOVERY_REQUIRED_NO_AUTOMATIC_RETRY')
-                root_file(ROOT_STATE/'current.json',json.dumps({**marker,'status':'UPGRADE_RECOVERY_REQUIRED',
+                root_file(ROOT_STATE/'current.json',json.dumps({**marker,'status':'UPGRADE_RECOVERY_REQUIRED','themis_required':themis,
                           'last_upgrade':dict(attempt)}).encode(),0o600)
                 raise
         raise
 
 
+def recover_themis():
+    """Retry reviewed code activation, never an effect or an older database."""
+    marker=json.loads(read_root_file(ROOT_STATE/'current.json'))
+    if marker.get('status')!='UPGRADE_RECOVERY_REQUIRED' or marker.get('themis_required') is not True:
+        raise ValueError('THEMIS_RECOVERY_RECORD_REQUIRED')
+    attempt=marker['last_upgrade'];release=Path(attempt['release']);backup=Path(attempt['backup'])
+    if release.name!=attempt['commit']:raise ValueError('RECOVERY_RELEASE_CHANGED')
+    check_themis_release(release);idle_check()
+    op=pwd.getpwnam(OPERATOR);core=pwd.getpwnam(CORE)
+    if (op.pw_uid,core.pw_uid)!=(marker['operator_uid'],marker['core_uid']):raise ValueError('RECOVERY_ACCOUNTS_CHANGED')
+    account=inspect_core_account(core,release)
+    policy=json.loads(read_root_file(backup/'peers-before.json'))
+    before=json.loads(read_root_file(backup/'marker-before.json'))
+    if 'operator_context_before' in attempt:
+        context=attempt['operator_context_before']
+    else:
+        # Compatibility for recovery journals written by previous installers.
+        context=json.loads(operator_python('from core.execution.bridge import operator_context;import json;print(json.dumps(operator_context()))').stdout)
+    try:
+        idle_check();system_unit('stop',CORE_UNIT,BRIDGE_UNIT)
+        stamp=str(time.time_ns())
+        core_copy=backup/('recovery-core-'+stamp+'.sqlite3')
+        bridge_copy=backup/('recovery-bridge-'+stamp+'.sqlite3')
+        snapshot_database(Path(core.pw_dir)/'core.sqlite3',core_copy,0,0)
+        snapshot_database(Path(op.pw_dir)/'.local/state/rio/execution-bridge/core.sqlite3',bridge_copy,0,0)
+        if before.get('themis_required'):check_switch_snapshots(core_copy,bridge_copy)
+        root_file(POLICY,json.dumps({**policy,'release':str(release)}).encode())
+        for name,text in units(release,op,core,themis=True).items():root_file(SYSTEM_UNITS/name,text.encode())
+        replace_frontend(op,frontend_bytes(release))
+        system_unit('daemon-reload');system_unit('start',BRIDGE_UNIT,CORE_UNIT)
+        result=operator_probe('THEMIS_RECOVERY',THEMIS_SMOKE,release=release,backup=backup)
+        if result['health']['process_uid']!=core.pw_uid or result['health']['isolation_audit']['operator_context']!=context:
+            raise ValueError('UPGRADE_CONTEXT_MISMATCH')
+        updated={**marker,'status':'ISOLATED_CORE_ACTIVE','release':str(release),'commit':attempt['commit'],
+                 'smoke':result,'account_audit':account,'last_upgrade':{**attempt,'status':'RECOVERED_THEMIS_LATEST_HISTORY_PRESERVED'}}
+        root_file(ROOT_STATE/'current.json',json.dumps(updated).encode(),0o600);save_operator_report(updated)
+        print(json.dumps({'status':updated['last_upgrade']['status'],'commit':updated['commit']}))
+    except BaseException:
+        system_unit('stop',CORE_UNIT,BRIDGE_UNIT)
+        raise
+
+
 def main():
     p=argparse.ArgumentParser(description='Core account migration; no PC or device commands')
-    mode=p.add_mutually_exclusive_group(required=True);mode.add_argument('--install',action='store_true');mode.add_argument('--rollback',action='store_true');mode.add_argument('--upgrade',action='store_true')
+    mode=p.add_mutually_exclusive_group(required=True);mode.add_argument('--install',action='store_true');mode.add_argument('--rollback',action='store_true');mode.add_argument('--upgrade',action='store_true');mode.add_argument('--recover-themis',action='store_true')
+    mode.add_argument('--rollback-themis',action='store_true',help='Return only to the last protected release, keeping both live ledgers')
     p.add_argument('--commit')
+    p.add_argument('--source-project',type=Path,help='Reviewed same-repository worktree; upgrade only')
+    p.add_argument('--themis',action='store_true',help='Enable independent operator approval; upgrade only, no legacy downgrade')
     a=p.parse_args()
+    if a.source_project is not None and not a.upgrade:raise ValueError('SOURCE_WORKTREE_UPGRADE_ONLY')
+    if a.themis and not a.upgrade:raise ValueError('THEMIS_UPGRADE_ONLY')
     if os.getuid()!=0:raise SystemExit('관리자 인증이 필요합니다. 비밀번호는 채팅에 보내지 마세요.')
-    if (a.install or a.upgrade) and not a.commit:raise ValueError('REVIEWED_COMMIT_REQUIRED')
+    if (a.install or a.upgrade or a.rollback_themis) and not a.commit:raise ValueError('REVIEWED_COMMIT_REQUIRED')
     root_directory(ROOT_STATE,0o700)
     fd=os.open(ROOT_STATE/'manager.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
     try:
@@ -467,7 +843,11 @@ def main():
         try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:raise ValueError('MIGRATION_ALREADY_RUNNING') from None
         if a.install:install(a.commit)
-        elif a.upgrade:upgrade(a.commit)
+        elif a.upgrade:
+            if a.themis:upgrade(a.commit,a.source_project,themis=True)
+            else:upgrade(a.commit,a.source_project)
+        elif a.rollback_themis:upgrade(a.commit,previous=True)
+        elif a.recover_themis:recover_themis()
         else:idle_check();rollback(json.loads(read_root_file(ROOT_STATE/'current.json')))
     finally:os.close(fd)
 

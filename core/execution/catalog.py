@@ -7,6 +7,8 @@ import re
 from pathlib import Path
 
 from .builtins import builtin_contracts
+from .pc_power import power_route
+from .themis_policy import SERVICE_TARGETS, wake_binding
 from .types import TEXT, enum, fingerprint, spec, validate
 from core.browser_url import direct_url, requested_url, public_url
 
@@ -96,6 +98,9 @@ class Catalog:
                         revisions[variable] = 'UNREADABLE'
                 revisions['execution_enabled'] = os.getenv('RIO_HOME_EXECUTION_ENABLED')
                 tool['binding_revision'] = fingerprint(revisions)
+            if tool['name'] in {'pc.wake', 'pc.shutdown'}:
+                tool['target_binding'] = wake_binding()
+                tool['power_route'] = power_route(tool['name'], tool['target_binding'])
             tool['revision'] = fingerprint(tool)
             if search.casefold() in (tool['name'] + ' ' + tool['description']).casefold():
                 result.append(tool)
@@ -145,6 +150,11 @@ class Catalog:
             return chosen('home.smartthings', target=direct_st[1], action=direct_st[2])
         if clean in {'/core status', '/status core'}:
             return chosen('core.status')
+        if clean in {'/disk status', '디스크 여유', '디스크 여유 공간'}:
+            return chosen('disk.status')
+        service = re.fullmatch(r'/service status ([a-z]+)', clean)
+        if service and service[1] in SERVICE_TARGETS:
+            return chosen('service.status', service=service[1])
         pc = parse_pc_request(clean)
         if pc in {'on', 'off', 'status'}:
             return chosen({'on': 'pc.wake', 'off': 'pc.shutdown', 'status': 'pc.status'}[pc])
