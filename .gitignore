@@ -50,6 +50,9 @@ services/rio-screen-translate/.venv/
 .antseed-gate-eval/
 
 # Private runtime state, evaluation data and backups stay outside code commits.
+/config/identity*.yaml
+/config/identity*.yml
+!/config/identity.example.yaml
 .env.*
 !.env.example
 /data/

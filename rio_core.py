@@ -54,7 +54,7 @@ def build_system_prompt(identity: dict[str, Any]) -> str:
 
     name = str(identity_cfg.get("name", "")).strip()
     role = str(identity_cfg.get("role", "")).strip()
-    user_address = str(identity_cfg.get("user_address", "")).strip()
+    user_address = identity_cfg.get("user_address")
     core = identity_cfg.get("core", [])
     persona = str(personality.get("persona", "")).strip()
     tone = personality.get("tone", [])
@@ -69,8 +69,10 @@ def build_system_prompt(identity: dict[str, Any]) -> str:
     if role:
         parts.append(f"역할: {role}")
 
-    if user_address:
-        parts.append(f"사용자 호칭: {user_address}")
+    if isinstance(user_address, str) and user_address.strip():
+        parts.append(f"사용자 호칭: {user_address.strip()}")
+    else:
+        parts.append("사용자 호칭은 생략하고, 이름이나 관계를 임의로 정하지 않는다.")
 
     if core:
         parts.append("")

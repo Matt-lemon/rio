@@ -30,6 +30,30 @@ def runtime(monkeypatch):
     return module
 
 
+@pytest.mark.parametrize("evidence, needed", [
+    ("code", "코드"), ("screen", "화면"), ("file", "파일"),
+    ("device_info", "모델명"), ("memory", "기록"), (None, "자료"), ("other", "자료"),
+])
+def test_gate_requests_evidence_without_personal_address(runtime, evidence, needed):
+    reply = runtime.gate_block_reply(evidence)
+    assert needed in reply and reply.endswith("주세요.")
+    assert len(reply.split(". ")) == 2
+
+
+def test_identity_controls_address_even_with_memory(runtime):
+    from rio_memory_context import build_memory_block
+    for address in (None, "", "  "):
+        prompt = runtime.build_system_prompt({"identity": {"user_address": address}})
+        assert "호칭은 생략" in prompt
+    assert "호칭은 생략" in runtime.build_system_prompt({})
+    prompt = runtime.build_system_prompt({"identity": {"user_address": "  테스트님  "}})
+    assert "사용자 호칭: 테스트님" in prompt
+    for memories in ([], [{"content": "지난 세션에서 사용한 호칭은 예시님"}]):
+        block = build_memory_block(memories)
+        assert "호칭이나 말투를 바꾸지 않는다" in block
+        assert "사용자 호칭:" not in block
+
+
 def test_explicit_core_flag_routes_to_service_presenter_only(runtime, monkeypatch):
     from core.execution import console
     presenter = Mock(return_value=True)
