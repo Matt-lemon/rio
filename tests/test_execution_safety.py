@@ -132,7 +132,9 @@ def test_old_ten_column_database_migrates_without_rewriting_history(tmp_path):
     db.execute("INSERT INTO calls VALUES('oldkey','oldtask','x','{}','r','control','UNKNOWN',NULL,1,2)")
     db.commit();db.close();path.chmod(0o600)
     migrated=Store(root)
-    row=migrated.calls('oldtask')[0]
+    # Unattributed historical calls remain on disk but cannot be recalled by a project.
+    assert migrated.calls('oldtask') == []
+    row=migrated.row('SELECT * FROM calls WHERE id=?',('oldkey',))
     assert row['id']=='oldkey' and row['state']=='UNKNOWN' and row['result'] is None
     assert row['phase']=='LEGACY_UNCLASSIFIED'
     assert migrated.rows('SELECT * FROM call_phases')==[]

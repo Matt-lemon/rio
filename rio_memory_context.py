@@ -7,35 +7,50 @@ from core.memory.nas_client import NasMemoryClient
 def enabled() -> bool:
     return os.getenv("RIO_MEMORY_ENABLED", os.getenv("MEMORY_READ_ENABLED", "false")).lower() in {"1", "true", "yes", "on"}
 
-def should_recall_memory(user_text: str) -> bool:
+_LEGACY_TRIGGERS = (
+    "기억",
+    "뭐였",
+    "뭐였지",
+    "어땠지",
+    "전에",
+    "예전에",
+    "지난번",
+    "내 컴퓨터",
+    "내 사양",
+    "내 그래픽",
+    "내 gpu",
+    "내 cpu",
+    "내 램",
+    "내 메모리",
+    "내 장비",
+    "내 설정",
+    "내 취향",
+    "내 선호",
+    "내가 쓰는",
+    "내가 사용하는",
+    "우리 프로젝트",
+    "리오 프로젝트",
+)
+
+
+def _nas_memory_rules() -> bool:
+    try:
+        from rio_model_routing import routing_enabled
+        return routing_enabled()
+    except Exception:
+        return False
+
+
+def _legacy_should_recall_memory(user_text: str) -> bool:
     text = user_text.lower()
+    return any(trigger in text for trigger in _LEGACY_TRIGGERS)
 
-    triggers = (
-        "기억",
-        "뭐였",
-        "뭐였지",
-        "어땠지",
-        "전에",
-        "예전에",
-        "지난번",
-        "내 컴퓨터",
-        "내 사양",
-        "내 그래픽",
-        "내 gpu",
-        "내 cpu",
-        "내 램",
-        "내 메모리",
-        "내 장비",
-        "내 설정",
-        "내 취향",
-        "내 선호",
-        "내가 쓰는",
-        "내가 사용하는",
-        "우리 프로젝트",
-        "리오 프로젝트",
-    )
 
-    return any(trigger in text for trigger in triggers)
+def should_recall_memory(user_text: str) -> bool:
+    if _nas_memory_rules():
+        from rio_model_routing import memory_requested
+        return memory_requested(user_text)
+    return _legacy_should_recall_memory(user_text)
 
 
 def retrieve_memory(
@@ -48,7 +63,15 @@ def retrieve_memory(
     if not should_recall_memory(user_text):
         return []
 
-    return memory.safe_search(user_text, limit=5)
+    if _nas_memory_rules():
+        from rio_model_routing import recall_query
+        query = recall_query(user_text)
+        if not query:
+            return []
+    else:
+        query = user_text
+
+    return memory.safe_search(query, limit=5)
 
 
 def build_memory_block(memories: list[dict[str, Any]]) -> str:

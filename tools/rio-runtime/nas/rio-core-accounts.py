@@ -221,7 +221,14 @@ def source_release(commit, source_project=None):
     head=as_operator(['/usr/bin/git','-C',str(source),'rev-parse','HEAD']).stdout.decode().strip()
     if head!=commit:raise ValueError('REVIEWED_COMMIT_CHANGED')
     files=as_operator(['/usr/bin/git','-C',str(source),'ls-tree','-r','--name-only',commit]).stdout.decode().splitlines()
-    files=[p for p in files if (p.startswith('core/') and p.endswith('.py')) or ('/' not in p and p.endswith('.py')) or p in ('config/identity.yaml','config/identity.nas.yaml','tools/rio-runtime/nas/rio-themis.py','tools/rio-runtime/nas/rio-core-accounts.py')]
+    reference_files={
+        'schema.sql','receipt-v1.schema.json',
+        'rust/work-contract/Cargo.toml','rust/work-contract/Cargo.lock',
+        'rust/work-contract/src/lib.rs','rust/work-contract/src/main.rs',
+        'config/identity.yaml','config/identity.nas.yaml',
+        'tools/rio-runtime/nas/rio-themis.py','tools/rio-runtime/nas/rio-core-accounts.py',
+    }
+    files=[p for p in files if (p.startswith('core/') and p.endswith('.py')) or ('/' not in p and p.endswith('.py')) or p in reference_files]
     changed=as_operator(['/usr/bin/git','-C',str(source),'diff','--name-only',commit,'--',*files]).stdout
     if changed.strip():raise ValueError('REVIEWED_CORE_SOURCE_CHANGED')
     data=as_operator(['/usr/bin/git','-C',str(source),'archive','--format=tar',commit,'--',*files]).stdout

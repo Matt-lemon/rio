@@ -5,6 +5,9 @@ import json
 import re
 
 from .types import ToolResult, encoded
+from .lifecycle import call_binding, require_binding
+from .capability import valid_output
+from . import coding
 
 
 PHASE_RANK = {'LEGACY_UNCLASSIFIED': -1, 'PREPARED': 0, 'ATTEMPTED': 1, 'ACCEPTED': 2, 'RESULT_CONFIRMED': 3}
@@ -32,16 +35,25 @@ class ToolRunner:
         # Old RETURNED recorded only delivery of an opaque reply, not execution.
         # Preserve that historical row while refusing to use it as completion.
         return call['state'] in UNRESOLVED or (call.get('phase') == 'LEGACY_UNCLASSIFIED'
-                    and call.get('effect') == 'control' and call['state'] == 'RETURNED'
+                     and call.get('effect') == 'control' and call['state'] == 'RETURNED'
                     and call.get('name', '').startswith('legacy.'))
 
-    def phase(self, key, phase, source, claim=None, *, running=False, result=None):
+    @staticmethod
+    def _confirmed_coding_result(row):
+        if (row['name'] == coding.NAME and row['phase'] == 'RESULT_CONFIRMED'
+                and not ToolRunner.unresolved(dict(row)) and row['result']):
+            return ToolResult.restore(json.loads(row['result']))
+        return None
+
+    def phase(self, key, phase, source, claim=None, *, running=False, result=None, descriptor=None):
         with self.store.transaction(claim, running=running, revision=running) as db:
-            row = db.execute('SELECT * FROM calls WHERE id=?', (key,)).fetchone()
+            row = db.execute('SELECT c.* FROM calls c JOIN tasks t ON t.id=c.task_id WHERE c.id=? AND t.project=?', (key,self.store.project)).fetchone()
             if row is None:
                 raise ValueError('REQUEST_NOT_FOUND')
             if claim is not None and row['task_id'] != claim['id']:
                 raise ValueError('REQUEST_ID_CONFLICT')
+            if result is not None and (confirmed := self._confirmed_coding_result(row)) is not None:
+                return confirmed
             state = result.status if result is not None else row['state']
             if result is None and phase == 'ATTEMPTED' and state == 'PREPARED':
                 state = 'IN_FLIGHT'
@@ -52,6 +64,17 @@ class ToolRunner:
                        (key, phase, state, source, self.store.executor_token or 0, claim['fence'] if claim else 0, self.store.clock()))
             db.execute('UPDATE calls SET phase=?,state=?,result=COALESCE(?,result),updated=? WHERE id=?',
                        (current_phase, state, encoded(result.public()) if result else None, self.store.clock(), key))
+            if result is not None and phase == 'RESULT_CONFIRMED' and row['name'] == coding.NAME:
+                proof = coding.test_pass_for_write(row, claim['session_id'], result) if claim is not None else None
+                db.execute('UPDATE calls SET coding_test_pass=? WHERE id=?', (proof, key))
+            if descriptor is not None and result is not None and state in {'OBSERVED','SUCCEEDED'} and phase=='RESULT_CONFIRMED':
+                from .types import fingerprint
+                proof={'call_id':key,'capability_id':descriptor['capability_id'],'capability_version':descriptor['version'],
+                       'capability_revision':row['revision'],'implementation_revision':descriptor['implementation_revision'],
+                       'task_revision':claim['revision'],'args_sha256':fingerprint(json.loads(row['args'])),
+                       'result_sha256':fingerprint(result.public())}
+                db.execute('INSERT INTO events(task_id,session_id,kind,payload,created) VALUES(?,?,?,?,?)',
+                    (row['task_id'],claim['session_id'],'CALL_CAPABILITY_EVIDENCE',encoded(proof),self.store.clock()))
 
     def call(self, task, name, arguments, request_id, revision, browser):
         if not re.fullmatch(r'[A-Za-z0-9_-]{8,100}', request_id):
@@ -61,16 +84,22 @@ class ToolRunner:
         with self.store.transaction(task) as db:
             old = db.execute('SELECT * FROM calls WHERE id=?', (request_id,)).fetchone()
             if old:
-                if old['task_id'] != task['id'] or old['name'] != name or old['args'] != encoded(arguments):
+                # An opaque legacy receipt is evidence of uncertainty only.
+                # Its old catalog revision is preserved, never accepted for dispatch.
+                opaque = old['state'] == 'RETURNED' and self.unresolved(dict(old))
+                if old['args'] != encoded(arguments):
                     raise ValueError('REQUEST_ID_CONFLICT')
-                if old['state'] == 'RETURNED' and self.unresolved(dict(old)):
+                require_binding(
+                    call_binding(old['id'],old['task_id'],old['name'],old['args'],old['revision'],old['effect']),
+                    call_binding(request_id,task['id'],name,encoded(arguments),old['revision'] if opaque else revision,effect))
+                if opaque:
                     return ToolResult('UNKNOWN', '과거 응답은 실행 결과의 증거가 아니야. 원본을 보존하고 재전송하지 않을게.', request_id=request_id)
                 return ToolResult.restore(json.loads(old['result'])) if old['result'] else ToolResult(
                     'UNKNOWN', '이전 요청 결과가 미확정이야. 다시 보내지 않을게.', request_id=request_id)
             now = self.store.clock()
-            db.execute('INSERT INTO calls(id,task_id,name,args,revision,effect,state,result,created,updated,owner_token,fence,phase) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            db.execute('INSERT INTO calls(id,task_id,name,args,revision,effect,state,result,created,updated,owner_token,fence,phase,task_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                        (request_id, task['id'], name, encoded(arguments), revision, effect, 'PREPARED', None, now, now,
-                        task['owner_token'], task['fence'], 'PREPARED'))
+                        task['owner_token'], task['fence'], 'PREPARED', task['revision'] if name == coding.NAME else None))
             db.execute('INSERT INTO call_phases(call_id,phase,state,source,owner_token,fence,created) VALUES(?,?,?,?,?,?,?)',
                        (request_id, 'PREPARED', 'PREPARED', 'DURABLE_RESERVATION', task['owner_token'], task['fence'], now))
         progress = Progress(self, task, request_id)
@@ -87,7 +116,7 @@ class ToolRunner:
                     progress.attempted()
                     result = (self.adapters.call_checked(checked, arguments, request_id, browser)
                               if hasattr(self.adapters, 'call_checked') else self.adapters.call(name, arguments, request_id, browser))
-                if not isinstance(result, ToolResult) or result.request_id not in {None, request_id}:
+                if not valid_output(result, request_id):
                     result = ToolResult('UNKNOWN', '도구 결과의 형식이나 요청 ID를 확인하지 못했어. 재전송하지 않을게.')
         except ValueError as error:
             if str(error) in {'EXECUTOR_FENCED', 'TASK_FENCED'}:
@@ -101,15 +130,24 @@ class ToolRunner:
         result.request_id = request_id
         terminal = result.status not in UNRESOLVED
         if terminal:
-            self.phase(request_id, 'RESULT_CONFIRMED', 'STRUCTURED_ADAPTER_RESULT', task, result=result)
+            confirmed = self.phase(request_id, 'RESULT_CONFIRMED', 'STRUCTURED_ADAPTER_RESULT', task, result=result,
+                                   descriptor=tool if 'capability_id' in tool else None)
+            if confirmed is not None:
+                return confirmed
         else:
             with self.store.transaction(task, running=False, revision=False) as db:
+                if name == coding.NAME:
+                    # A separate status lookup can win while the original
+                    # approval-wait response is still in transit.
+                    current = db.execute('SELECT * FROM calls WHERE id=?', (request_id,)).fetchone()
+                    if (confirmed := self._confirmed_coding_result(current)) is not None:
+                        return confirmed
                 db.execute('UPDATE calls SET state=?,result=?,updated=? WHERE id=?',
                            (result.status, encoded(result.public()), self.store.clock(), request_id))
         return result
 
     def status(self, request_id, session):
-        row = self.store.row('SELECT calls.*,tasks.session_id FROM calls JOIN tasks ON tasks.id=calls.task_id WHERE calls.id=?', (request_id,))
+        row = self.store.row('SELECT calls.*,tasks.session_id FROM calls JOIN tasks ON tasks.id=calls.task_id WHERE calls.id=? AND tasks.project=?', (request_id,self.store.project))
         if row is None or row['session_id'] != session:
             raise ValueError('REQUEST_NOT_FOUND')
         if row['result']:
@@ -118,7 +156,7 @@ class ToolRunner:
                 return result
         try:
             result = self.adapters.status(row['name'], json.loads(row['args']), request_id)
-            if not isinstance(result, ToolResult) or result.request_id not in {None, request_id}:
+            if not valid_output(result, request_id):
                 raise ValueError('RESULT_ID_MISMATCH')
             if result.status not in {'SUCCEEDED', 'OBSERVED', 'SCHEDULED', 'FAILED', 'REJECTED', 'CANCELLED', 'UNKNOWN', 'DISPATCHED'}:
                 raise ValueError('NO_EXISTING_RESULT')
@@ -126,6 +164,36 @@ class ToolRunner:
             return ToolResult('UNKNOWN', '이전 결과 조회에 실패했어. 요청을 다시 보내지 않을게.',
                               request_id=request_id, code='RESULT_LOOKUP_UNAVAILABLE')
         result.request_id = request_id
+        if row['name']=='pc.wake' and result.status=='DISPATCHED' and result.code=='ACCEPTED':
+            # Acceptance is a durable historical observation, not boot success.
+            # Preserve it once on manual resume/status without sending again.
+            with self.store.transaction() as db:
+                current=db.execute('SELECT * FROM calls WHERE id=?',(request_id,)).fetchone()
+                if current['result'] and not self.unresolved(dict(current)):
+                    return ToolResult.restore(json.loads(current['result']))
+                if current['phase'] not in {'ACCEPTED','RESULT_CONFIRMED'}:
+                    now=self.store.clock()
+                    db.execute('INSERT INTO call_phases(call_id,phase,state,source,owner_token,fence,created) VALUES(?,?,?,?,?,?,?)',
+                               (request_id,'ACCEPTED','DISPATCHED','EXISTING_ID_LOOKUP',self.store.executor_token or 0,0,now))
+                    db.execute("UPDATE calls SET state='DISPATCHED',phase='ACCEPTED',result=?,updated=? WHERE id=?",
+                               (encoded(result.public()),now,request_id))
+            return result
+        if (row['name']==coding.NAME and result.status=='UNKNOWN'
+                and result.code=='CODING_RESULT_UNCONFIRMED'):
+            # A reviewed runner's pending receipt supersedes the earlier
+            # approval-wait message, but is not a confirmed terminal result.
+            with self.store.transaction() as db:
+                current=db.execute('SELECT * FROM calls WHERE id=?',(request_id,)).fetchone()
+                if current['result'] and not self.unresolved(dict(current)):
+                    return ToolResult.restore(json.loads(current['result']))
+                value=encoded(result.public())
+                if current['result']!=value or current['state']!='UNKNOWN':
+                    db.execute('INSERT INTO events(task_id,session_id,kind,payload,created) VALUES(?,?,?,?,?)',
+                               (row['task_id'],session,'RESULT_LOOKUP_UNCONFIRMED',encoded({'request_id':request_id,
+                                'previous_state':current['state'],'previous_result':json.loads(current['result']) if current['result'] else None,
+                                'result':result.public()}),self.store.clock()))
+                    db.execute("UPDATE calls SET state='UNKNOWN',result=?,updated=? WHERE id=?",(value,self.store.clock(),request_id))
+            return result
         if result.status not in UNRESOLVED:
             # Result lookup is allowed under the new owner, never a new dispatch.
             with self.store.transaction() as db:
@@ -145,12 +213,13 @@ class ToolRunner:
                 for phase in phases:
                     db.execute('INSERT INTO call_phases(call_id,phase,state,source,owner_token,fence,created) VALUES(?,?,?,?,?,?,?)',
                                (request_id, phase, result.status, 'EXISTING_ID_LOOKUP', self.store.executor_token or 0, 0, self.store.clock()))
-                db.execute("UPDATE calls SET state=?,result=?,phase='RESULT_CONFIRMED',updated=? WHERE id=?",
-                           (result.status, encoded(result.public()), self.store.clock(), request_id))
+                proof = coding.test_pass_for_write(current, session, result)
+                db.execute("UPDATE calls SET state=?,result=?,phase='RESULT_CONFIRMED',coding_test_pass=?,updated=? WHERE id=?",
+                           (result.status, encoded(result.public()), proof, self.store.clock(), request_id))
         return result
 
     def history(self, request_id, session):
-        row = self.store.row('SELECT calls.id,calls.phase,calls.state,tasks.session_id FROM calls JOIN tasks ON tasks.id=calls.task_id WHERE calls.id=?', (request_id,))
+        row = self.store.row('SELECT calls.id,calls.phase,calls.state,tasks.session_id FROM calls JOIN tasks ON tasks.id=calls.task_id WHERE calls.id=? AND tasks.project=?', (request_id,self.store.project))
         if row is None or row['session_id'] != session:
             raise ValueError('REQUEST_NOT_FOUND')
         return {'request_id': request_id, 'phase': row['phase'], 'state': row['state'],

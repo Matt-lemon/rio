@@ -12,7 +12,7 @@ from core.execution.bridge import Bridge
 from core.execution.catalog import Catalog
 from core.execution.store import Store
 from core.execution.themis_client import ApprovalConsole
-from core.execution.types import ToolResult, enum, spec
+from core.execution.types import ToolResult, encoded, enum, fingerprint, spec
 
 SESSION='a'*32
 KEY='themis_request_01'
@@ -280,17 +280,118 @@ def test_queue_rate_limit_is_persistent_and_no_history_is_erased(setup):
     assert s.sends==[]
 
 
-@pytest.mark.parametrize('limit',['MAX_PENDING','MAX_HISTORY'])
-def test_pending_and_retained_history_limits_fail_closed(setup,monkeypatch,limit):
+def test_pending_limit_fails_closed_until_slot_closes(setup,monkeypatch):
     import core.execution.themis as module
-    s=setup;monkeypatch.setattr(module,limit,2)
-    for n in range(2):
-        key='bounded_intent_'+str(n)
+    s=setup;monkeypatch.setattr(module,'MAX_PENDING',2)
+    keys=['bounded_intent_'+str(n) for n in range(2)]
+    for key in keys:
         s.app.dispatch({**s.request,'request_id':key})
-        if limit=='MAX_HISTORY':s.app.approval_dispatch({'op':'deny','session':SESSION,'request_id':key},os.getuid())
     with pytest.raises(ValueError,match='QUEUE_LIMIT'):
         s.app.dispatch({**s.request,'request_id':'bounded_overflow'})
     assert len(s.store.rows('SELECT * FROM themis_intents'))==2 and s.sends==[]
+    s.app.approval_dispatch({'op':'deny','session':SESSION,'request_id':keys[0]},os.getuid())
+    result=s.app.dispatch({**s.request,'request_id':'bounded_overflow'})
+    assert result['result']['code']=='USER_APPROVAL_REQUIRED'
+    assert len(s.store.rows('SELECT * FROM themis_intents'))==3 and s.sends==[]
+
+
+def test_recent_rate_limit_includes_finalized_intents(setup,monkeypatch):
+    import core.execution.themis as module
+    s=setup;monkeypatch.setattr(module,'ISSUES_PER_MINUTE',2)
+    keys=['recent_closed_'+str(n) for n in range(2)]
+    for key in keys:
+        s.app.dispatch({**s.request,'request_id':key})
+        s.app.approval_dispatch({'op':'deny','session':SESSION,'request_id':key},os.getuid())
+    with pytest.raises(ValueError,match='QUEUE_LIMIT'):
+        s.app.dispatch({**s.request,'request_id':'new_after_recent'})
+    assert s.app.dispatch({**s.request,'request_id':keys[0]})['result']['code']=='APPROVAL_DENIED'
+    s.now[0]+=61
+    result=s.app.dispatch({**s.request,'request_id':'new_after_recent'})
+    assert result['result']['code']=='USER_APPROVAL_REQUIRED'
+    assert len(s.store.rows('SELECT * FROM themis_intents'))==3 and s.sends==[]
+
+
+def test_pending_index_is_additive_and_used_for_admission(setup):
+    from core.execution.themis import Themis
+    s=setup
+    s.app.dispatch(s.request)
+    prior=s.store.rows('SELECT * FROM themis_intents')
+    previous_events=s.store.rows('SELECT * FROM themis_events')
+    # Simulate a pre-upgrade DB; only the new index is absent.
+    with s.store.transaction() as db:
+        db.execute('DROP INDEX themis_pending_expires')
+    reopened=Themis(s.store,s.catalog,s.app.themis.source)
+    details=s.store.rows("EXPLAIN QUERY PLAN SELECT COUNT(*) FROM themis_intents WHERE state='PENDING' AND expires>?",(s.now[0],))
+    assert any('themis_pending_expires' in row['detail'] and 'SEARCH' in row['detail'] for row in details)
+    assert s.store.rows('SELECT * FROM themis_intents')==prior
+    assert s.store.rows('SELECT * FROM themis_events')==previous_events
+    assert reopened.pending(SESSION)[0]['request_id']==s.request['request_id']
+
+
+def test_finalized_history_beyond_legacy_cap_preserves_audit_and_replay(setup,monkeypatch):
+    s=setup
+    s.app.dispatch(s.request);p=preview(s)
+    first=confirm(s,p)
+    denied={**s.request,'request_id':'old_denied_intent'}
+    s.app.dispatch(denied)
+    s.app.approval_dispatch({'op':'deny','session':SESSION,'request_id':denied['request_id']},os.getuid())
+    before=s.store.row('SELECT * FROM themis_intents WHERE id=?',(denied['request_id'],))
+    with s.store.transaction() as db:
+        # Populate only a disposable DB. Real old approval/denial above
+        # exercise the normal API; bulk fixtures make the threshold cheap.
+        age=s.now[0]-10000
+        canonical=json.loads(before['canonical'])
+        fixtures=[]
+        for n in range(4097):
+            old_request={**s.request,'request_id':f'history_{n:05d}'}
+            digest=fingerprint({'request':old_request,'canonical':canonical})
+            fixtures.append((old_request['request_id'],SESSION,encoded(old_request),
+                             before['canonical'],digest,before['source'],age,age+120))
+        db.executemany("INSERT INTO themis_intents VALUES(?,?,?,?,?,?,'DENIED',?,?,NULL)",fixtures)
+        db.executemany("INSERT INTO themis_events(id,kind,created,digest) VALUES(?,'USER_DENIED',?,?)",
+                       ((row[0],age,row[4]) for row in fixtures))
+    old_intents=s.store.rows('SELECT * FROM themis_intents ORDER BY id')
+    old_events=s.store.rows('SELECT * FROM themis_events ORDER BY seq')
+    s.now[0]+=121
+    new={**s.request,'request_id':'approval_after_history'}
+    original=s.app.themis.event
+    def abort(*args,**kwargs):
+        original(*args,**kwargs)
+        raise RuntimeError('synthetic rollback')
+    monkeypatch.setattr(s.app.themis,'event',abort)
+    with pytest.raises(RuntimeError,match='synthetic rollback'):
+        s.app.dispatch(new)
+    assert s.store.rows('SELECT * FROM themis_intents ORDER BY id')==old_intents
+    assert s.store.rows('SELECT * FROM themis_events ORDER BY seq')==old_events
+    monkeypatch.setattr(s.app.themis,'event',original)
+    answer=s.app.dispatch(new)
+    assert answer['result']['code']=='USER_APPROVAL_REQUIRED'
+    assert s.app.dispatch(new)==answer and len(s.sends)==1
+    assert len(s.store.rows('SELECT * FROM themis_intents'))==len(old_intents)+1
+    assert len(s.store.rows('SELECT * FROM themis_events'))==len(old_events)+1
+    # Denied request remains permanently denied; it cannot be restaged
+    # with altered arguments. Consumed request cannot transmit again.
+    assert s.app.dispatch(denied)['result']['code']=='APPROVAL_DENIED'
+    assert s.app.dispatch({**s.request,'request_id':'history_00000'})['result']['code']=='APPROVAL_DENIED'
+    with pytest.raises(ValueError,match='APPROVAL_ID_CONFLICT'):
+        s.app.dispatch({**denied,'args':{'target':'거실','action':'on'}})
+    assert confirm(s,p)['result']==first['result'] and len(s.sends)==1
+    second_store=Store(s.store.root,clock=lambda:s.now[0])
+    try:
+        second=Bridge(second_store,catalog=s.catalog,adapters=s.app.engine.runner.adapters,require_approval=True)
+        assert second.dispatch(new)['result']['code']=='USER_APPROVAL_REQUIRED'
+        fresh=second.approval_dispatch({'op':'preview','session':SESSION,'request_id':new['request_id']},os.getuid())
+        command={'op':'confirm','session':SESSION,'request_id':new['request_id'],
+                 'digest':fresh['digest'],'nonce':fresh['nonce']}
+        observed=second.approval_dispatch(command,os.getuid())
+        assert observed['result']['status']=='OBSERVED'
+        assert second.approval_dispatch(command,os.getuid())['result']==observed['result']
+        assert len(s.sends)==2
+        assert second_store.row('SELECT COUNT(*) AS n FROM themis_intents')['n']==len(old_intents)+1
+        assert second_store.rows('SELECT * FROM themis_events WHERE seq<=? ORDER BY seq',(old_events[-1]['seq'],))==old_events
+        assert second_store.rows('SELECT * FROM themis_intents WHERE id!=? ORDER BY id',(new['request_id'],))==old_intents
+    finally:
+        second_store.close()
 
 
 def test_restarted_bridge_preserves_approval_and_existing_unknown(setup):
@@ -454,8 +555,8 @@ def main_pc_binding(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME',str(tmp_path))
     monkeypatch.delenv('RIO_PC_TRANSPORT',raising=False)
     path=tmp_path/'pc.json'
-    binding={'schema_version':1,'enabled':True,'device_id':'00000000-0000-4000-8000-000000000001',
-             'label':'컴퓨터','component':'main','confirmed_pc_virtual_switch':True,'pc_host':'192.0.2.10'}
+    binding={'schema_version':1,'enabled':True,'device_id':'12345678-1234-1234-1234-000000000001',
+             'label':'컴퓨터','component':'main','confirmed_pc_virtual_switch':True,'pc_host':'192.0.2.11'}
     path.write_text(json.dumps(binding));path.chmod(0o600)
     monkeypatch.setenv('RIO_PC_TARGET_FILE',str(path))
     return path, binding
@@ -492,7 +593,7 @@ def test_rule_is_opt_in_and_limited_to_exact_direct_user_action_and_target(setup
     assert s.app.dispatch({**core,'request_id':'shutdown_test','name':'pc.shutdown',
                            'original_request':'/pc off','revision':shutdown['revision']})['result']['code']=='USER_APPROVAL_REQUIRED'
     with pytest.raises(ValueError,match='EXPLICIT_COMMAND_REQUIRED'):direct(s,'direct_wrong_action','/pc off')
-    changed={**binding,'pc_host':'192.0.2.11'}
+    changed={**binding,'pc_host':'192.0.2.12'}
     path.write_text(json.dumps(changed))
     assert direct(s,'direct_new_target')['code']=='USER_APPROVAL_REQUIRED'
     path.write_text(json.dumps(binding))
@@ -875,6 +976,10 @@ def test_wake_two_readers_commit_only_one_receipt(wake_flow):
         events=first.result(3)
     for kind in ('APPROVAL_RESULT','RESULT_RECONCILED'):
         assert sum(e['kind']==kind for e in events)==1
+    completed=[e for e in events if e['kind']=='TASK_FINISHED' and e['payload'].get('state')=='COMPLETED']
+    assert len(completed)==1
+    outbox=s.core.store.rows('SELECT * FROM work_memory_outbox_v1')
+    assert len(outbox)==1 and outbox[0]['event_seq']==completed[0]['seq']
     assert len(s.sends)==1
 
 
@@ -979,4 +1084,193 @@ def test_missing_result_must_not_infer_acceptance_from_calls_alone(wake_flow,def
                 SELECT id,'ACCEPTED','DISPATCHED','test',owner_token+?,fence+?,created FROM calls WHERE id=?""",
                 (int(defect=='wrong_owner'),int(defect=='wrong_fence'),s.key))
     assert s.app.dispatch(s.query)['code']=='WAKE_OUTCOME_UNKNOWN'
+    assert len(s.sends)==1
+
+def _restart_core(s):
+    from core.execution.engine import Task
+    from core.execution.isolated import RemoteAdapters, RemoteCatalog
+    from core.execution.service import Application
+    from core.execution.store import Store
+    from core.execution.wake_receipts import WakeReceipts
+    peer=s.core.wake_receipts.peer
+    store=Store(s.core.store.root, clock=lambda:s.now[0])
+    no_model=Mock(side_effect=AssertionError('model access'))
+    task=Task(store, catalog=RemoteCatalog(peer), adapters=RemoteAdapters(peer,store),
+              selector=no_model, planner=no_model, responder=no_model)
+    receipts=WakeReceipts(task, peer, clock=lambda:s.now[0])
+    s.core=Application(store, task, wake_receipts=receipts)
+    return store, task, no_model
+
+
+def test_wake_observed_completion_enqueues_memory_once_and_reports(wake_flow):
+    s=wake_flow
+    decide(s,operator(s,'review',request_id=s.key))
+    assert len(s.sends)==1
+    s.now[0]+=2
+    events=s.poll()
+    task=s.core.task.status(SESSION,s.ident)
+    assert task['state']=='COMPLETED' and task['tag']=='work'
+    finished=[e for e in events if e['kind']=='TASK_FINISHED'
+              and e['payload'].get('state')=='COMPLETED']
+    assert len(finished)==1
+    assert finished[0]['payload']['task_revision']==task['revision']
+    outbox=s.core.store.rows('SELECT * FROM work_memory_outbox_v1')
+    assert len(outbox)==1
+    assert outbox[0]['project']=='rio' and outbox[0]['task_id']==s.ident
+    assert outbox[0]['event_seq']==finished[0]['seq']
+    assert outbox[0]['task_revision']==task['revision']
+    assert outbox[0]['state']=='PENDING'
+    assert s.poll()==events
+    assert len(s.core.store.rows('SELECT * FROM work_memory_outbox_v1'))==1
+    assert len(s.sends)==1
+    import work_memory
+    result=work_memory.process_pending(s.core.store, project='rio')
+    assert result['processed']==1 and result['remaining']==0
+    with work_memory.WorkJournal.read_from_store(s.core.store) as journal:
+        records=journal.recall('', authorized_project='rio').records
+    assert len(records)==1
+    assert records[0]['outcome']=='REPORTED'
+    assert records[0]['task_id']==s.ident
+    assert records[0]['event_seq']==finished[0]['seq']
+    assert records[0]['task_revision']==task['revision']
+    assert len(s.sends)==1
+
+
+@pytest.mark.parametrize('first',['events','status','resume'])
+def test_wake_receipt_restart_first_read_matches_resume(wake_flow,first):
+    s=wake_flow
+    decide(s,operator(s,'review',request_id=s.key))
+    assert len(s.sends)==1
+    s.now[0]+=2
+    store, task, no_model = _restart_core(s)
+    try:
+        if first=='events':
+            events=s.poll()
+        elif first=='status':
+            assert s.core.dispatch(dict(op='task.status',session=SESSION,id=s.ident))['state']=='COMPLETED'
+            events=s.poll()
+        else:
+            task.resume(SESSION,s.ident)
+            task.run(s.ident)
+            events=s.poll()
+        no_model.assert_not_called()
+        state=task.status(SESSION,s.ident)
+        assert state['state']=='COMPLETED' and state['tag']=='work'
+        finished=[e for e in events if e['kind']=='TASK_FINISHED'
+                  and e['payload'].get('state')=='COMPLETED']
+        assert len(finished)==1
+        assert finished[0]['payload']['task_revision']==state['revision']
+        outbox=store.rows('SELECT * FROM work_memory_outbox_v1')
+        assert len(outbox)==1
+        assert outbox[0]['project']=='rio' and outbox[0]['task_id']==s.ident
+        assert outbox[0]['event_seq']==finished[0]['seq']
+        assert outbox[0]['task_revision']==state['revision']
+        assert len(s.sends)==1
+        import work_memory
+        assert work_memory.process_pending(store, project='rio')['processed']==1
+        with work_memory.WorkJournal.read_from_store(store) as journal:
+            records=journal.recall('', authorized_project='rio').records
+        assert [r['outcome'] for r in records]==['REPORTED']
+    finally:
+        store.close()
+
+
+def test_wake_completion_repeated_and_restart_keep_one_memory_entry(wake_flow):
+    s=wake_flow
+    decide(s,operator(s,'review',request_id=s.key))
+    s.now[0]+=2
+    first=s.poll()
+    for _ in range(3):
+        s.now[0]+=2
+        assert s.poll()==first
+    store, task, no_model = _restart_core(s)
+    try:
+        s.now[0]+=2
+        events=s.poll()
+        assert events==first
+        assert no_model.call_count==0
+        completed=[e for e in events if e['kind']=='TASK_FINISHED'
+                   and e['payload'].get('state')=='COMPLETED']
+        assert len(completed)==1
+        assert len(store.rows('SELECT * FROM work_memory_outbox_v1'))==1
+        assert len(s.sends)==1
+    finally:
+        store.close()
+
+
+def test_wake_completion_rolls_back_atomically_and_retries(wake_flow,monkeypatch):
+    s=wake_flow
+    decide(s,operator(s,'review',request_id=s.key))
+    s.now[0]+=2
+    store=s.core.store
+    assert s.core.task.status(SESSION,s.ident)['state']=='UNKNOWN'
+    original=store.append_turn_db
+    monkeypatch.setattr(store,'append_turn_db',
+                        lambda *a,**k: (_ for _ in ()).throw(RuntimeError('synthetic rollback')))
+    with pytest.raises(RuntimeError):
+        s.poll()
+    assert s.core.task.status(SESSION,s.ident)['state']=='UNKNOWN'
+    assert not [e for e in s.core.task.events(SESSION,0)
+                if e['kind']=='TASK_FINISHED' and e['payload'].get('state')=='COMPLETED']
+    assert store.rows('SELECT * FROM work_memory_outbox_v1')==[]
+    assert store.calls(s.ident)[0]['state']=='UNKNOWN'
+    monkeypatch.setattr(store,'append_turn_db',original)
+    events=s.poll()
+    assert s.core.task.status(SESSION,s.ident)['state']=='COMPLETED'
+    completed=[e for e in events if e['kind']=='TASK_FINISHED'
+               and e['payload'].get('state')=='COMPLETED']
+    assert len(completed)==1
+    outbox=store.rows('SELECT * FROM work_memory_outbox_v1')
+    assert len(outbox)==1 and outbox[0]['event_seq']==completed[0]['seq']
+    assert len(s.sends)==1
+
+
+@pytest.mark.parametrize('status,code',[('UNKNOWN','WAKE_OUTCOME_UNKNOWN'),('DISPATCHED','ACCEPTED')])
+def test_wake_unconfirmed_or_accepted_receipt_creates_no_success_memory(wake_flow,status,code):
+    s=wake_flow
+    s.core.wake_receipts.peer=SimpleNamespace(request=lambda op,**kw:ToolResult(
+        status,'아직 확정 아님',{'receipt_from_ledger':True},s.key,code=code).public())
+    s.now[0]+=2
+    events=s.poll()
+    assert s.core.task.status(SESSION,s.ident)['state']=='UNKNOWN'
+    assert not [e for e in events if e['kind']=='TASK_FINISHED'
+                and e['payload'].get('state')=='COMPLETED']
+    assert s.core.store.rows('SELECT * FROM work_memory_outbox_v1')==[]
+    assert s.core.store.rows('SELECT * FROM work_memory_v1')==[]
+    assert not s.sends
+
+
+def test_wake_denied_terminal_records_failed_memory_once(wake_flow):
+    s=wake_flow
+    operator(s,'reject',request_id=s.key)
+    s.now[0]+=2
+    events=s.poll()
+    assert s.core.task.status(SESSION,s.ident)['state']=='FAILED'
+    finished=[e for e in events if e['kind']=='TASK_FINISHED'
+              and e['payload'].get('state')=='FAILED']
+    assert len(finished)==1
+    outbox=s.core.store.rows('SELECT * FROM work_memory_outbox_v1')
+    assert len(outbox)==1 and outbox[0]['event_seq']==finished[0]['seq']
+    import work_memory
+    assert work_memory.process_pending(s.core.store, project='rio')['processed']==1
+    with work_memory.WorkJournal.read_from_store(s.core.store) as journal:
+        records=journal.recall('', authorized_project='rio').records
+    assert [r['outcome'] for r in records]==['FAILED']
+    assert not s.sends
+
+
+def test_consumption_rechecks_exact_intent_bytes_and_rolls_back(setup,monkeypatch):
+    s=setup;s.app.dispatch(s.request);p=preview(s)
+    original=s.app.themis.consume
+    def tamper(db,key,permit,actor,request):
+        changed=dict(request,original_request="different approved request")
+        db.execute("UPDATE themis_intents SET request=? WHERE id=?",(encoded(changed),key))
+        return original(db,key,permit,actor,request)
+    monkeypatch.setattr(s.app.themis,'consume',tamper)
+    with pytest.raises(ValueError,match='APPROVAL_SCOPE_CHANGED'):confirm(s,p)
+    row=s.store.row("SELECT request,state FROM themis_intents")
+    assert json.loads(row['request'])==s.request and row['state']=='PENDING'
+    assert s.store.rows('SELECT * FROM bridge_calls')==[] and s.sends==[]
+    monkeypatch.setattr(s.app.themis,'consume',original)
+    confirm(s,p)
     assert len(s.sends)==1

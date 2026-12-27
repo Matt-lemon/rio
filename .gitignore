@@ -74,3 +74,5 @@ services/rio-screen-translate/.venv/
 *.jks
 *.keystore
 *.dump
+/rust/work-contract/target/
+/config/coding-pilot*.json

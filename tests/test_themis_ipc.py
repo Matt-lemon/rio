@@ -121,6 +121,39 @@ def staged(peer):
     return request
 
 
+def test_ipc_pre_stage_withdrawals_do_not_consume_admission_after_restart(tmp_path):
+    from core.execution.themis import ISSUES_PER_MINUTE
+    root=tmp_path/'broker';root.mkdir(mode=0o700)
+    process=launch(root)
+    try:
+        core=PeerClient(root/'core.sock',os.getuid())
+        operator=PeerClient(root/'approval.sock',os.getuid())
+        tool=next(r for r in core.request('catalog',search='',planner=False) if r['name']=='fixture.action')
+        request=dict(session=SESSION,name=tool['name'],args={'action':'off'},
+                     revision=tool['revision'],original_request='synthetic only')
+        withdrawn=[f'ipc_withdrawn_{n:03d}' for n in range(ISSUES_PER_MINUTE+1)]
+        for key in withdrawn:
+            stop_args=dict(session=SESSION,request_id=key,revision=tool['revision'])
+            assert core.request('intent.cancel',**stop_args)['outcome']=='REVOKED'
+            assert core.request('intent.cancel',**stop_args)['outcome']=='REVOKED'
+        assert operator.request('inbox',session=SESSION)==[]
+        stop(process)
+        process=launch(root)
+        assert core.request('call',request_id=withdrawn[0],**request)['result']['code']=='APPROVAL_CANCELLED'
+        with pytest.raises(ValueError,match='APPROVAL_CLOSED'):
+            operator.request('review',session=SESSION,request_id=withdrawn[0])
+        admitted=[f'ipc_admitted_{n:03d}' for n in range(ISSUES_PER_MINUTE)]
+        for key in admitted:
+            assert core.request('call',request_id=key,**request)['result']['code']=='USER_APPROVAL_REQUIRED'
+        assert core.request('intent.cancel',session=SESSION,request_id=admitted[0],
+                            revision=tool['revision'])['outcome']=='REVOKED'
+        with pytest.raises(ValueError,match='APPROVAL_QUEUE_LIMIT'):
+            core.request('call',request_id='ipc_admitted_overflow',**request)
+        assert not (root/'sent.txt').exists()
+    finally:
+        stop(process)
+
+
 def test_approval_survives_core_reconnect_and_bridge_kill_never_resends(tmp_path):
     root=tmp_path/'broker';root.mkdir(mode=0o700)
     process=launch(root,blocked=True)
@@ -159,7 +192,7 @@ def test_direct_wake_requires_the_peers_foreground_tty(tmp_path, monkeypatch):
     monkeypatch.delenv('RIO_PC_TRANSPORT',raising=False)
     binding=root/'pc.json'
     binding.write_text(json.dumps({'schema_version':1,'label':'컴퓨터','component':'main','enabled':True,
-        'device_id':'00000000-0000-4000-8000-000000000001','pc_host':'192.0.2.10',
+        'device_id':'12345678-1234-1234-1234-000000000001','pc_host':'192.0.2.11',
         'confirmed_pc_virtual_switch':True}))
     binding.chmod(0o600);monkeypatch.setenv('RIO_PC_TARGET_FILE',str(binding))
     process=launch(root)

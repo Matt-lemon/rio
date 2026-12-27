@@ -55,8 +55,10 @@ def registry_search(query):
 
 
 class Adapters:
-    def __init__(self, store):
+    def __init__(self, store, *, plugins=None):
+        from .plugins import PluginSet
         self.store = store
+        self.plugins = plugins if plugins is not None else PluginSet()
 
     def call_checked(self, descriptor, args, key, browser):
         return self.call(descriptor['name'], args, key, browser, expected_hash=descriptor.get('package_hash'),
@@ -64,6 +66,8 @@ class Adapters:
 
     def call_tracked(self, descriptor, args, key, browser, progress):
         from .catalog import Catalog
+        if descriptor['name'].startswith('plugin.'):
+            return self.plugins.dispatch(descriptor,args,key,progress)
         if Catalog.effect(descriptor, args) == 'read' or descriptor['name'].startswith('browser.'):
             progress.attempted('READ_OR_NAVIGATION_BOUNDARY')
         return self.call(descriptor['name'], args, key, browser, expected_hash=descriptor.get('package_hash'),

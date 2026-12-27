@@ -11,11 +11,14 @@ gi.require_version('Gdk', '3.0')
 from gi.repository import Gdk, GLib, Gtk, Pango
 
 from .themis_client import ERROR_MESSAGES
+from .themis_desktop import coding_details
+from .coding import NAME as CODING_JOB
 from .types import encoded
 
 APP_NAME = '디케(Dike)'
 
 NAMES = {
+    CODING_JOB:'격리 코딩 작업',
     'pc.wake':'메인 PC 켜기', 'pc.shutdown':'메인 PC 종료',
     'home.light':'조명', 'home.smartthings':'SmartThings 조명',
     'spotify.control':'음악', 'spotify.timer.cancel':'음악 정지 예약 취소',
@@ -159,13 +162,17 @@ class Prompt(Gtk.Window):
         heading = title(item['title'], item['arguments'])
         body.add(label('메인 PC를 켤까요?' if item['title']=='pc.wake' else heading, 'title'))
         body.add(label(origin(item), 'note'))
-        extra = details(item['arguments'])
+        coding_review = item['title']==CODING_JOB and item['arguments'] is not None
+        extra = coding_details(item) if coding_review else details(item['arguments'])
         if extra:
             area = Gtk.ScrolledWindow()
             area.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-            area.set_max_content_height(140)
+            area.set_max_content_height(240 if coding_review else 140)
             area.set_propagate_natural_height(True)
-            area.add(label(extra))
+            execution = label(extra)
+            if coding_review:
+                execution.set_selectable(True)
+            area.add(execution)
             body.add(area)
         if item['original']:
             original = label('요청 문구  “'+item['original']+'”', 'note')

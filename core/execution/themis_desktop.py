@@ -6,6 +6,7 @@ import secrets
 import stat
 
 from .types import encoded, fingerprint, safe_text
+from . import coding
 
 
 def local_display():
@@ -66,13 +67,37 @@ def check_desktop(pid, uid):
 def view(item):
     """Bind the exact reviewed object without returning internal bindings or proofs."""
     canonical = item['canonical']
-    raw = encoded(canonical['arguments'])
-    redacted = safe_text(raw, 4096) != raw
+    args = canonical['arguments']
+    is_coding = canonical['name']==coding.NAME
+    if is_coding:
+        redacted = (not isinstance(args,dict) or set(args)!={'project','request'}
+                    or not coding.explicit_coding_request(args['request'])
+                    or safe_text(args['project'])!=args['project']
+                    or canonical.get('risk')!='once' or canonical.get('effect')!='compute'
+                    or not all(isinstance(canonical.get(k),str) and re.fullmatch('[a-f0-9]{64}',canonical[k])
+                               for k in ('target_binding','artifact_sha256','revision')))
+        scope = {k:canonical[k] for k in ('target_binding','artifact_sha256','revision')} if not redacted else None
+    else:
+        raw = encoded(args)
+        redacted = safe_text(raw, 4096) != raw
     return {k: item[k] for k in ('request_id', 'origin_session', 'origin', 'risk', 'expires')} | {
-        'title': canonical['name'], 'arguments': None if redacted else canonical['arguments'],
+        'title': canonical['name'], 'arguments': None if redacted else args,
         'original': safe_text(item['original_request'], 180).replace('\n', ' '),
         'eligible': item['rule_scope'] is not None,
-        'binding': fingerprint({k: item[k] for k in ('request_id','origin_session','canonical','expires')})}
+        'binding': fingerprint({k: item[k] for k in ('request_id','origin_session','canonical','expires')}),
+        **({'coding_scope':scope} if is_coding else {})}
+
+
+def coding_details(item):
+    """One printable, reversible view of the full approved body and scope."""
+    scope = item['coding_scope']
+    args = item['arguments']
+    return ('실행 범위: 이 프로젝트의 새 격리 작업 공간에서 1회 실행\n'
+            '프로젝트: '+encoded(args['project'])+'\n'
+            '격리 대상: '+scope['target_binding']+'\n'
+            '실행기: '+scope['artifact_sha256']+'\n'
+            '실행 버전: '+scope['revision']+'\n\n'
+            '요청과 완료 조건 전체 (JSON 문자열 표기):\n'+encoded(args['request']))
 
 
 def snapshot(themis):

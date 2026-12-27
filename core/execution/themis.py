@@ -8,12 +8,12 @@ import re
 import secrets
 from dataclasses import dataclass
 
+from . import coding
 from .pc_power import BLOCKS, changed_power_scope
 from .themis_policy import APPROVAL_TTL as TTL, approval_class, direct_rule_scope
 from .types import ToolResult, encoded, fingerprint, safe_text
 
 MAX_PENDING = 32
-MAX_HISTORY = 4096
 ISSUES_PER_MINUTE = 16
 MAX_RULES = 128
 
@@ -39,6 +39,21 @@ class Themis:
                 '(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL,kind TEXT NOT NULL,'
                 'created REAL NOT NULL,actor_uid INTEGER,digest TEXT NOT NULL)')
             db.execute('CREATE INDEX IF NOT EXISTS themis_created ON themis_intents(created)')
+            # Pre-stage withdrawals have a zero-duration, terminal fence in
+            # the original table for rollback compatibility. They were never
+            # admitted. Keep their audit and ID, but bound the admission scan
+            # independently of any number of such fences.
+            db.execute("CREATE INDEX IF NOT EXISTS themis_stage_created "
+                       "ON themis_intents(created) "
+                       "WHERE NOT (state='CANCELLED' AND created=expires)")
+            # Keep the durable audit/ID ledger intact; admission and idle
+            # polling must not scan all previously finalized requests.
+            db.execute("CREATE INDEX IF NOT EXISTS themis_pending_expires "
+                       "ON themis_intents(expires) WHERE state='PENDING'")
+            # A Core request can be stopped after its IPC boundary but before
+            # staging. Retain an immutable key fence for that arrival order.
+            db.execute('CREATE TABLE IF NOT EXISTS themis_stop_requests '
+                       '(id TEXT PRIMARY KEY,session TEXT NOT NULL,revision TEXT NOT NULL,created REAL NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS themis_review_audit ('
                        'event_seq INTEGER PRIMARY KEY,review_session TEXT,rule_id TEXT)')
             db.execute('CREATE TABLE IF NOT EXISTS themis_rules ('
@@ -50,11 +65,40 @@ class Themis:
                        'id TEXT PRIMARY KEY,scope TEXT NOT NULL,created REAL NOT NULL,'
                        'created_by INTEGER NOT NULL,request_id TEXT NOT NULL,revoked REAL)')
             db.execute('CREATE UNIQUE INDEX IF NOT EXISTS themis_denied_scope ON themis_denials(scope) WHERE revoked IS NULL')
+            # Older reviewed Bridges only check themis_intents for duplicate
+            # IDs. Backfill terminal fences for any earlier stop-only records.
+            for stopped in db.execute(
+                    'SELECT s.* FROM themis_stop_requests s LEFT JOIN themis_intents i ON i.id=s.id '
+                    'WHERE i.id IS NULL').fetchall():
+                self._reserve_stopped_id(db, stopped)
+            # An older Bridge might already have restaged a withdrawn ID. Do
+            # not permit it after this release starts; preserve its audit.
+            for row in db.execute("SELECT i.* FROM themis_intents i JOIN themis_stop_requests s "
+                                  "ON s.id=i.id WHERE i.state='PENDING'").fetchall():
+                db.execute("UPDATE themis_intents SET state='CANCELLED',nonce_hash=NULL WHERE id=?",(row['id'],))
+                self.event(db,row,'CORE_CANCELLED_AFTER_ROLLBACK')
             # An in-flight decision may have rolled back when the Bridge died.
             # Preserve the request and deadline, but require a fresh review.
             for row in db.execute("SELECT id,digest FROM themis_intents WHERE state='PENDING' AND nonce_hash IS NOT NULL").fetchall():
                 db.execute('UPDATE themis_intents SET nonce_hash=NULL WHERE id=?', (row['id'],))
                 self.event(db, row, 'REVIEW_RESET')
+
+    @staticmethod
+    def _stop_fence(stopped):
+        # No call arguments or approval authority have arrived. The canonical
+        # sentinel is explicitly a withdrawal, not an invented tool request.
+        request = {'op':'intent.cancel','session':stopped['session'],'request_id':stopped['id'],
+                   'revision':stopped['revision'],'original_request':''}
+        canonical = {'name':'core.intent.cancelled','arguments':{},'revision':stopped['revision'],
+                     'origin':{'path':'core-bridge','user_uid':None},'withdrawn_before_stage':True}
+        return request, canonical, fingerprint({'request':request,'canonical':canonical})
+
+    def _reserve_stopped_id(self, db, stopped):
+        request, canonical, digest = self._stop_fence(stopped)
+        db.execute("INSERT INTO themis_intents VALUES(?,?,?,?,?,?,'CANCELLED',?,?,NULL)",
+                   (stopped['id'],stopped['session'],encoded(request),encoded(canonical),
+                    digest,self.source,stopped['created'],stopped['created']))
+        self.event(db,{'id':stopped['id'],'digest':digest},'CORE_CANCELLED_BEFORE_STAGE')
 
     def canonical(self, request, tool, origin):
         return {'name': tool['name'], 'arguments': request['args'], 'revision': tool['revision'],
@@ -62,6 +106,7 @@ class Themis:
                 'effect': self.catalog.effect(tool, request['args']),
                 'risk': approval_class(self.catalog, tool, request['args']),
                 'target_binding': tool.get('target_binding'), 'origin': origin,
+                **({'artifact_sha256':tool['artifact_sha256']} if tool['name']==coding.NAME else {}),
                 **({'power_route': tool['power_route']} if 'power_route' in tool else {})}
 
     def event(self, db, row, kind, actor=None, *, reviewer=None, rule_id=None):
@@ -89,7 +134,15 @@ class Themis:
         if force or not self.live(row):
             state = 'SCOPE_CHANGED' if row['source'] != self.source else 'EXPIRED'
         else:
-            state = changed_power_scope(json.loads(row['canonical']))
+            canonical = json.loads(row['canonical'])
+            state = changed_power_scope(canonical)
+            if canonical.get('name')==coding.NAME:
+                try:
+                    bound = self.coding_bound(row,json.loads(row['request']),canonical)
+                except (ValueError, TypeError):
+                    bound = False
+                if not bound:
+                    state = 'SCOPE_CHANGED'
         if state:
             with self.store.transaction() as db:
                 changed=db.execute("UPDATE themis_intents SET state=?,nonce_hash=NULL WHERE id=? AND state='PENDING'",(state,row['id']))
@@ -99,29 +152,97 @@ class Themis:
 
     def stage(self, request, tool, origin=None):
         origin = origin or {'path': 'core-bridge', 'user_uid': None}
+        if tool['name']==coding.NAME and (not coding.exact_call(request) or origin!={'path':'core-bridge','user_uid':None}):
+            raise ValueError('APPROVAL_SCOPE_CHANGED')
         canonical = self.canonical(request, tool, origin)
         body = encoded(request)
         if len(body.encode()) > 8192:raise ValueError('APPROVAL_REQUEST_LIMIT')
         digest = fingerprint({'request': request, 'canonical': canonical})
         with self.store.transaction() as db:
             old = db.execute('SELECT * FROM themis_intents WHERE id=?', (request['request_id'],)).fetchone()
+            stopped = db.execute('SELECT * FROM themis_stop_requests WHERE id=?',
+                                 (request['request_id'],)).fetchone()
+            if stopped and (origin != {'path':'core-bridge','user_uid':None}
+                    or stopped['session'] != request['session'] or stopped['revision'] != request['revision']):
+                raise ValueError('APPROVAL_ID_CONFLICT')
             if old:
-                if old['digest'] != digest:raise ValueError('APPROVAL_ID_CONFLICT')
+                if old['digest'] != digest:
+                    if (not stopped or old['state']!='CANCELLED'
+                            or old['digest']!=self._stop_fence(stopped)[2]):
+                        raise ValueError('APPROVAL_ID_CONFLICT')
+                    # Bind the first delayed call to its real digest for
+                    # subsequent replay checks. Never reopen the fence. The
+                    # prior stop event retains its independently hashed proof.
+                    db.execute('UPDATE themis_intents SET request=?,canonical=?,digest=?,source=? '
+                               'WHERE id=?',
+                               (body,encoded(canonical),digest,self.source,request['request_id']))
+                    self.event(db,{'id':request['request_id'],'digest':digest},'CANCELLED_STAGE_IGNORED')
             else:
                 now = self.store.clock()
-                total = db.execute('SELECT COUNT(*) FROM themis_intents').fetchone()[0]
+                # Retained history is an audit and replay-prevention ledger,
+                # not a live queue. Never evict it to make room for a new ID.
+                # Pending and rate bounds still apply transactionally.
                 pending = db.execute("SELECT COUNT(*) FROM themis_intents WHERE state='PENDING' AND expires>?", (now,)).fetchone()[0]
-                recent = db.execute('SELECT COUNT(*) FROM themis_intents WHERE created>?', (now-60,)).fetchone()[0]
-                if total >= MAX_HISTORY or pending >= MAX_PENDING or recent >= ISSUES_PER_MINUTE:
+                # Only the zero-duration terminal marker written by
+                # _reserve_stopped_id is excluded. A genuinely staged
+                # request still counts after denial, expiry or cancellation.
+                # Force the partial index even when SQLite has no statistics;
+                # cap the count at the admission threshold.
+                recent = db.execute("SELECT COUNT(*) FROM (SELECT 1 FROM themis_intents "
+                                    "INDEXED BY themis_stage_created WHERE "
+                                    "NOT (state='CANCELLED' AND created=expires) "
+                                    "AND created>? LIMIT ?)",
+                                    (now-60,ISSUES_PER_MINUTE)).fetchone()[0]
+                if pending >= MAX_PENDING or recent >= ISSUES_PER_MINUTE:
                     raise ValueError('APPROVAL_QUEUE_LIMIT')
                 mode = tool.get('power_route', {}).get('mode')
-                state = mode if mode in BLOCKS else 'PENDING'
+                state = 'CANCELLED' if stopped else mode if mode in BLOCKS else 'PENDING'
                 db.execute('INSERT INTO themis_intents VALUES(?,?,?,?,?,?,?,?,?,NULL)',
                            (request['request_id'], request['session'], body, encoded(canonical),
                             digest, self.source, state, now, now+TTL))
                 self.event(db, {'id': request['request_id'], 'digest': digest},
                            'PROPOSED' if state == 'PENDING' else state)
         return self.status(request['session'], request['request_id'])
+
+    def cancel_core_intent(self, session, key, revision):
+        # Core may withdraw its own proposal, but cannot authorize or revoke
+        # a direct operator request. The same DB transaction serializes this
+        # decision with consume(), independently of the live dispatch lock.
+        if not isinstance(session, str) or not re.fullmatch('[a-f0-9]{32}', session):
+            raise ValueError('INVALID_SESSION')
+        if not isinstance(key, str) or not re.fullmatch('[A-Za-z0-9_-]{8,100}', key):
+            raise ValueError('INVALID_REQUEST_ID')
+        if not isinstance(revision, str) or not re.fullmatch('[a-f0-9]{64}', revision):
+            raise ValueError('INVALID_REVISION')
+        with self.store.transaction() as db:
+            row = db.execute('SELECT * FROM themis_intents WHERE id=?',(key,)).fetchone()
+            if row:
+                saved = json.loads(row['canonical'])
+                if (row['session'] != session or saved.get('revision') != revision
+                        or saved.get('origin') != {'path':'core-bridge','user_uid':None}):
+                    raise ValueError('APPROVAL_NOT_FOUND')
+                if row['state'] == 'PENDING':
+                    db.execute("UPDATE themis_intents SET state='CANCELLED',nonce_hash=NULL WHERE id=?",(key,))
+                    self.event(db,row,'CORE_CANCELLED')
+                    return 'REVOKED'
+                if row['state'] in BLOCKS or row['state'] in {'DENIED','EXPIRED','SCOPE_CHANGED','CANCELLED'}:
+                    return 'REVOKED'
+                # CONSUMED can mean anything from pre-send crash to success;
+                # no further dispatch, replay or cancellation is authorized.
+                return 'DISPATCH_UNCERTAIN'
+            if db.execute('SELECT 1 FROM bridge_calls WHERE request_id=?',(key,)).fetchone():
+                return 'DISPATCH_UNCERTAIN'
+            old = db.execute('SELECT * FROM themis_stop_requests WHERE id=?',(key,)).fetchone()
+            if old and (old['session'] != session or old['revision'] != revision):
+                raise ValueError('APPROVAL_NOT_FOUND')
+            if not old:
+                old={'id':key,'session':session,'revision':revision,'created':self.store.clock()}
+                db.execute('INSERT INTO themis_stop_requests VALUES(?,?,?,?)',
+                           (key,session,revision,old['created']))
+            # Persist a rollback-readable terminal ID at the same boundary as
+            # the stop record. An older Bridge cannot restage it as PENDING.
+            self._reserve_stopped_id(db, old)
+            return 'REVOKED'
 
     def status(self, session, key):
         row = self.close_stale(self.row(session, key))
@@ -130,7 +251,7 @@ class Themis:
                               {'approval_required': False, 'approval_pending': False, 'commands_sent': 0},
                               key, code=row['state'])
         pending = row['state'] == 'PENDING' and self.live(row)
-        rejected = row['state'] in {'DENIED','EXPIRED','SCOPE_CHANGED'}
+        rejected = row['state'] in {'DENIED','EXPIRED','SCOPE_CHANGED','CANCELLED'}
         canonical = json.loads(row['canonical'])
         follow = (pending and canonical.get('name') == 'pc.wake'
                   and canonical.get('origin', {}).get('path') == 'core-bridge')
@@ -139,18 +260,30 @@ class Themis:
         return ToolResult('REJECTED' if rejected else 'UNKNOWN',
             message if pending
             else {'EXPIRED': '승인 요청이 만료됐어.', 'DENIED': '운영자가 거절했어.',
-                  'SCOPE_CHANGED': '승인 요청의 대상, 권한 또는 실행 버전이 달라졌어.'}.get(row['state'], '기존 실행 결과를 확인해야 해.'),
+                  'SCOPE_CHANGED': '승인 요청의 대상, 권한 또는 실행 버전이 달라졌어.',
+                  'CANCELLED': '원래 작업의 승인 요청이 철회됐어.'}.get(row['state'], '기존 실행 결과를 확인해야 해.'),
             {'approval_required': True, 'approval_pending': pending,
              **({'wake_receipt': True} if follow else {}),
              'commands_sent': None if row['state']=='CONSUMED' else 0},
             key, code='USER_APPROVAL_REQUIRED' if pending else {
                 'EXPIRED': 'APPROVAL_EXPIRED', 'DENIED': 'APPROVAL_DENIED',
-                'SCOPE_CHANGED': 'APPROVAL_SCOPE_CHANGED'}.get(row['state'], 'APPROVAL_CLOSED'))
+                'SCOPE_CHANGED': 'APPROVAL_SCOPE_CHANGED', 'CANCELLED': 'APPROVAL_CANCELLED'}.get(row['state'], 'APPROVAL_CLOSED'))
+
+    @staticmethod
+    def coding_bound(row, request, canonical):
+        return (canonical.get('name')==coding.NAME and coding.exact_call(request)
+                and request['request_id']==row['id'] and request['session']==row['session']
+                and request['args']==canonical.get('arguments') and request['revision']==canonical.get('revision')
+                and canonical.get('code_revision')==row['source']
+                and canonical.get('origin')=={'path':'core-bridge','user_uid':None}
+                and row['digest']==fingerprint({'request':request,'canonical':canonical}))
 
     def checked(self, row):
         request = json.loads(row['request'])
-        tool = self.catalog.check(request['name'], request['args'], request['revision'])
         previous = json.loads(row['canonical'])
+        if coding.NAME in (previous.get('name'),request.get('name')) and not self.coding_bound(row,request,previous):
+            raise ValueError('APPROVAL_SCOPE_CHANGED')
+        tool = self.catalog.check(request['name'], request['args'], request['revision'])
         if 'origin' not in previous or self.canonical(request, tool, previous['origin']) != previous:
             raise ValueError('APPROVAL_SCOPE_CHANGED')
         return request, tool
@@ -160,7 +293,7 @@ class Themis:
         origin = canonical.get('origin', {'path': 'core-bridge', 'user_uid': None})
         scope = direct_rule_scope(canonical, origin)
         return {'request_id': row['id'], 'origin_session': row['session'],
-                'original_request': safe_text(json.loads(row['request'])['original_request']),
+                'original_request': '' if canonical.get('name')==coding.NAME else safe_text(json.loads(row['request'])['original_request']),
                 'canonical': canonical, 'origin': origin, 'risk': canonical.get('risk'),
                 'rule_scope': scope, 'expires': row['expires']}
 
@@ -168,6 +301,8 @@ class Themis:
         nonce = secrets.token_hex(16)
         proof = self.proof(reviewer, phase, nonce)
         with self.store.transaction() as db:
+            current=db.execute('SELECT * FROM themis_intents WHERE id=?',(row['id'],)).fetchone()
+            self.require_open(current)
             db.execute('UPDATE themis_intents SET nonce_hash=? WHERE id=? AND state=?',
                        (proof, row['id'], 'PENDING'))
             self.event(db, row, 'PREVIEWED' if phase == 'first' else 'RECONFIRM_REQUIRED',
@@ -250,11 +385,20 @@ class Themis:
                    reviewer=reviewer, rule_id=rule_id)
         return rule_id
 
-    def consume(self, db, key, permit, actor):
+    def consume(self, db, key, permit, actor, request):
         row = db.execute('SELECT * FROM themis_intents WHERE id=?', (key,)).fetchone()
         if row is None:raise ValueError('APPROVAL_NOT_FOUND')
         self.require_open(row)
         if row['digest'] != permit.digest:raise ValueError('APPROVAL_SCOPE_CHANGED')
+        from .lifecycle import call_binding, require_approval_binding
+        saved, tool = self.checked(row)
+        canonical = json.loads(row['canonical'])
+        if (row['digest'] != fingerprint({'request':saved,'canonical':canonical})
+                or row['id'] != saved['request_id'] or row['session'] != saved['session']):
+            raise ValueError('APPROVAL_SCOPE_CHANGED')
+        require_approval_binding(
+            call_binding(key,row['session'],'themis.approval',encoded(saved),row['digest'],'approval'),
+            call_binding(request['request_id'],request['session'],'themis.approval',encoded(request),permit.digest,'approval'))
         scope = self.describe(row)['rule_scope']
         rule_id = permit.rule_id
         if scope and db.execute('SELECT id FROM themis_denials WHERE scope=? AND revoked IS NULL',
@@ -269,7 +413,9 @@ class Themis:
             raise ValueError('APPROVAL_CHALLENGE_INVALID')
         elif permit.remember:
             rule_id = self.remember(db, row, actor, permit.reviewer, deny=False)
-        db.execute("UPDATE themis_intents SET state='CONSUMED' WHERE id=?", (key,))
+        changed = db.execute("UPDATE themis_intents SET state='CONSUMED' WHERE id=? AND state='PENDING' AND digest=?", (key,permit.digest))
+        if changed.rowcount != 1:
+            raise ValueError('APPROVAL_SCOPE_CHANGED')
         self.event(db, row, 'RULE_USED' if permit.rule_id else 'USER_CONFIRMED', actor,
                    reviewer=permit.reviewer, rule_id=rule_id)
 

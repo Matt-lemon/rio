@@ -12,9 +12,7 @@ from .peers import BRIDGE_SOCKET, PeerClient, load_policy
 from .pc_power import BLOCKS
 
 
-APPROVAL_COMMANDS = frozenset({
-    '/approvals', '/approve', '/confirm', '/deny', '/approval-status', '/approval-rules', '/revoke-approval',
-})
+from core.terminal_input import APPROVAL_COMMANDS
 
 ERROR_MESSAGES = {
     **BLOCKS,

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import socketserver
 import stat
@@ -34,6 +35,44 @@ def operator_context():
             'memory':fingerprint({k:os.getenv(k) for k in ('RIO_MEMORY_ENABLED','MEMORY_READ_ENABLED','MEMORY_API_URL','MEMORY_MIN_SCORE','MEMORY_SEARCH_LIMIT','RIO_MEMORY_SHADOW')})}
 
 
+def _bridge_payload_history(payload):
+    turns = payload.get('recent_turns') or []
+    raw_texts = payload.get('recent_turn_texts')
+    if not isinstance(raw_texts, list) or len(raw_texts) != len(turns):
+        raw_texts = [
+            str(m.get('content', '')) if isinstance(m, dict) else ''
+            for m in turns
+        ]
+    history = []
+    for index, message in enumerate(turns):
+        if not isinstance(message, dict) or message.get('role') != 'user':
+            continue
+        history.append({
+            'role': 'user',
+            'content': str(raw_texts[index] if index < len(raw_texts)
+                           else message.get('content', '')),
+        })
+    return history
+
+
+def _bridge_local_request(payload):
+    from rio_model_routing import local_only_memory_request, nas_scope_active
+    if not isinstance(payload, dict):
+        return False
+    current = str(
+        payload.get('current_user_full')
+        or payload.get('current_user')
+        or payload.get('original_request')
+        or ''
+    )
+    if not current:
+        return False
+    if local_only_memory_request(current):
+        return True
+    scope = str(payload.get('session_scope') or '')
+    return nas_scope_active(current, _bridge_payload_history(payload), scope=scope)
+
+
 class Bridge:
     def __init__(self,store,*,catalog=None,adapters=None,project=None,require_approval=False):
         self.store=store
@@ -52,16 +91,50 @@ class Bridge:
 
     def result(self,row,result):
         history=self.engine.runner.history(row['request_id'],row['session_id']) if self.store.row('SELECT id FROM calls WHERE id=?',(row['request_id'],)) else None
-        return {'result':result.public(),'browser':self.snapshot(row['session_id']),'history':history}
+        value={'result':result.public(),'browser':self.snapshot(row['session_id']),'history':history}
+        from . import coding
+        if self.themis and row['name'] == coding.NAME and result.status == 'OBSERVED':
+            # Export only the original persisted proof, not a marker inferred
+            # from a successful-looking result or reconstructed after upgrade.
+            call = self.store.row("""SELECT c.*,i.digest AS approval_digest,
+                i.request AS approved_request,i.canonical AS approved_scope FROM calls c
+                JOIN themis_intents i ON i.id=c.id AND i.state='CONSUMED' AND i.session=?
+                JOIN tasks t ON t.id=c.task_id AND t.session_id=i.session AND t.project=?
+                WHERE c.id=? AND c.task_id=? AND c.args=? AND c.revision=?""",
+                (row['session_id'], self.store.project, row['request_id'], row['task_id'], row['args'], row['revision']))
+            saved = coding.saved_test_pass(call, row['session_id']) if call else None
+            if saved is not None:
+                proof, _, args = saved
+                try:
+                    request, scope = json.loads(call['approved_request']), json.loads(call['approved_scope'])
+                    if (proof['bridge_task_id'] == row['task_id'] and request == coding.call_request(
+                            row['session_id'], args, row['revision'], row['request_id'])
+                            and proof['approval_digest'] == call['approval_digest'] == fingerprint({'request': request, 'canonical': scope})
+                            and proof['result_sha256'] == fingerprint(value['result'])):
+                        value['coding_test_pass'] = proof
+                except (ValueError, TypeError, UnicodeError):
+                    pass  # The public result is unchanged; no verified memory evidence.
+        return value
 
     def call(self,request):
-        if set(request)!={'op','session','name','args','revision','request_id','original_request'}:
+        from . import coding
+        is_coding=request.get('name')==coding.NAME
+        if set(request)!={'op','session','name','args','revision','request_id'}|(
+                {'coding_contract','request_binding'} if is_coding else {'original_request'}):
             raise ValueError('BRIDGE_FIELDS_FORBIDDEN')
         session,key=request['session'],request['request_id']
         if not isinstance(session,str) or not re.fullmatch('[a-f0-9]{32}',session):raise ValueError('INVALID_SESSION')
         if not isinstance(key,str) or not re.fullmatch('[A-Za-z0-9_-]{8,100}',key):raise ValueError('INVALID_REQUEST_ID')
-        original=request['original_request']
-        if not isinstance(original,str) or not 1<=len(original)<=2000:raise ValueError('PUBLIC_REQUEST_REQUIRED')
+        if is_coding:
+            args=request['args']
+            if not isinstance(args,dict):raise ValueError('EXPLICIT_COMMAND_REQUIRED')
+            original=args.get('request')
+            if error:=coding.text_error(original):raise ValueError(error)
+            if not coding.exact_call(request) or not isinstance(request['revision'],str) or not re.fullmatch('[a-f0-9]{64}',request['revision']):
+                raise ValueError('EXPLICIT_COMMAND_REQUIRED')
+        else:
+            original=request['original_request']
+            if not isinstance(original,str) or not 1<=len(original)<=2000:raise ValueError('PUBLIC_REQUEST_REQUIRED')
         with self.lock:
             old=self.store.row('SELECT * FROM bridge_calls WHERE request_id=?',(key,))
             if old:
@@ -70,7 +143,9 @@ class Bridge:
                 return self.status(session,key)
             tool=self.catalog.check(request['name'],request['args'],request['revision'])
             browser=self.engine.browser(session)
-            if tool['name'].startswith('legacy.') or tool['name'] in {'pc.wake','pc.shutdown','spotify.timer.schedule','spotify.timer.cancel','browser.open_url','home.smartthings'}:
+            if is_coding and self.themis is None:
+                raise ValueError('CODING_APPROVAL_REQUIRED')
+            if is_coding or tool['name'].startswith('legacy.') or tool['name'] in {'pc.wake','pc.shutdown','spotify.timer.schedule','spotify.timer.cancel','browser.open_url','home.smartthings'}:
                 trusted=self.catalog.resolve(original,browser)
                 if not trusted or trusted.get('name')!=tool['name'] or trusted.get('arguments')!=request['args']:
                     raise ValueError('EXPLICIT_COMMAND_REQUIRED')
@@ -88,18 +163,26 @@ class Bridge:
     def _execute(self,request,tool,*,permit=None,actor=None):
         session,key=request['session'],request['request_id']
         tool=self.catalog.check(request['name'],request['args'],request['revision'])
+        from . import coding
+        exact=tool['name']==coding.NAME
+        if exact and (self.themis is None or permit is None or not coding.exact_call(request)):
+            raise ValueError('CODING_APPROVAL_REQUIRED')
         if self.themis:
             risk=approval_class(self.catalog,tool,request['args'])
             if risk=='blocked':raise ValueError('PRIVATE_READ_FORBIDDEN')
             if risk!='read' and permit is None:raise ValueError('USER_APPROVAL_REQUIRED')
-        task=self.store.create_task(session,request['original_request'])
+        # Never leave a queued Bridge task if a withdrawal wins between
+        # challenge validation and transactional permit consumption.
         with self.store.transaction() as db:
-            if permit is not None:self.themis.consume(db,key,permit,actor)
-            db.execute('INSERT INTO bridge_calls VALUES(?,?,?,?,?,?)',(key,session,tool['name'],encoded(request['args']),request['revision'],task['id']))
-        claim=self.store.claim_task(task['id']);browser=self.engine.browser(session)
+            if permit is not None:self.themis.consume(db,key,permit,actor,request)
+            original=request['args']['request'] if exact else request['original_request']
+            task_id=self.store.create_task_db(db,session,original,exact=exact)
+            db.execute('INSERT INTO bridge_calls VALUES(?,?,?,?,?,?)',(key,session,tool['name'],encoded(request['args']),request['revision'],task_id))
+        claim=self.store.claim_task(task_id);browser=self.engine.browser(session)
         result=self.engine.runner.call(claim,tool['name'],request['args'],key,request['revision'],browser)
         self.engine.save_browser(session,browser,claim)
-        self.store.update_task(task['id'],claim=claim,state='COMPLETED' if result.completed else 'UNKNOWN',answer=result.message)
+        state = 'COMPLETED' if result.completed else 'FAILED' if exact and result.status=='FAILED' and result.code=='CODING_TEST_FAILED' else 'UNKNOWN'
+        self.store.update_task(task_id,claim=claim,state=state,answer=result.message)
         row=self.store.row('SELECT * FROM bridge_calls WHERE request_id=?',(key,))
         return self.result(row,result)
 
@@ -205,6 +288,7 @@ class Bridge:
             raise
 
     def status(self,session,key):
+        from . import coding
         with self.lock:
             row=self.store.row('SELECT * FROM bridge_calls WHERE request_id=?',(key,))
             if not row and self.themis:
@@ -213,7 +297,37 @@ class Bridge:
             if not row or row['session_id']!=session:raise ValueError('REQUEST_NOT_FOUND')
             if not self.store.row('SELECT id FROM calls WHERE id=?',(key,)):
                 result=ToolResult('UNKNOWN','이전 중계 접수 뒤 실제 전송 여부가 미확정이야. 다시 보내지 않을게.',request_id=key)
+            elif row['name']=='pc.wake' and self.themis:
+                intent=self.store.row('SELECT canonical FROM themis_intents WHERE id=? AND session=?',(key,session))
+                if intent and json.loads(intent['canonical']).get('origin') == {'path':'core-bridge','user_uid':None}:
+                    value=self.wake_receipt(session,key,row['revision'])
+                    result=ToolResult.restore(value) if value else ToolResult('UNKNOWN',
+                        '전송 기록이 아직 미확정이야. 재전송하지 않을게.',request_id=key)
+                else:
+                    result=self.engine.runner.status(key,session)
+            elif row['name']==coding.NAME:
+                # This pilot has no external runner polling contract. Preserve
+                # a recorded pending receipt instead of replacing it with a
+                # generic adapter lookup message; never start the job again.
+                call=self.store.row('SELECT * FROM calls WHERE id=? AND task_id=?',(key,row['task_id']))
+                saved=ToolResult.restore(json.loads(call['result'])) if call and call['result'] else None
+                if (saved and call['state']=='UNKNOWN' and saved.status=='UNKNOWN'
+                        and saved.request_id==key and saved.code=='CODING_RESULT_UNCONFIRMED'
+                        and call['args']==row['args'] and call['revision']==row['revision']):
+                    result=saved
+                else:
+                    result=self.engine.runner.status(key,session)
             else:result=self.engine.runner.status(key,session)
+            # Repair a prior interrupted/older Bridge's tracking state from
+            # its own confirmed coding-call ledger, without dispatching again.
+            if row['name']==coding.NAME and result.status=='FAILED':
+                with self.store.transaction() as db:
+                    persisted=db.execute('SELECT * FROM calls WHERE id=? AND task_id=?',(key,row['task_id'])).fetchone()
+                    task=db.execute('SELECT * FROM tasks WHERE id=? AND session_id=? AND project=?',(row['task_id'],session,self.store.project)).fetchone()
+                    if (persisted and task and persisted['args']==row['args'] and persisted['revision']==row['revision']
+                            and coding.confirmed_test_failure(persisted,result)
+                            and task['state'] in {'PAUSED','WAITING_INPUT','UNKNOWN'}):
+                        self.store.transition_task_db(db,task,'resume','FAILED',answer=result.message)
             return self.result(row,result)
 
     def wake_receipt(self, session, key, revision):
@@ -270,19 +384,22 @@ class Bridge:
         for line in raw.decode('utf-8',errors='replace').splitlines()[-500:]:
             try:
                 item=json.loads(line)
-                if item['id'] in processed:continue
+                if item['id'] in processed or item.get('project') != self.store.project:continue
                 if item.get('ts') and time.time()-datetime.fromisoformat(item['ts']).timestamp()>7*86400:continue
-                rows.append({k:item[k] for k in ('id','kind','text')})
+                rows.append({k:item[k] for k in ('id','kind','text','project')})
             except (ValueError,TypeError,KeyError):pass
         return rows
 
     def dispatch(self,request):
         if not isinstance(request,dict):raise ValueError('INVALID_REQUEST')
         op=request.get('op')
-        fields={'health':set(),'catalog':{'search','planner'},'call':{'session','name','args','revision','request_id','original_request'},
+        from .coding import NAME as CODING_JOB
+        fields={'health':set(),'catalog':{'search','planner'},'call':{'session','name','args','revision','request_id'}|(
+                {'coding_contract','request_binding'} if request.get('name')==CODING_JOB else {'original_request'}),
                 'wake.receipt':{'session','request_id','revision'},
+                'intent.cancel':{'session','request_id','revision'},
                 'status':{'session','request_id'},'model.select':{'payload'},'model.plan':{'payload'},
-                'model.reply':{'session','request','results'},'research':{'query'},'legacy.events':set()}
+                'model.reply':{'session','request','results'},'model.dialogue.v1':{'session','request','context'},'research':{'query'},'legacy.events':set()}
         if op not in fields or set(request)!={'op'}|fields[op]:raise ValueError('BRIDGE_OPERATION_FORBIDDEN')
         if op=='health':return {'ready':True,'process_uid':os.getuid(),'docker_socket_access':os.access('/var/run/docker.sock',os.R_OK|os.W_OK),'automatic_build':False,
                                 'source_revision':source_revision(),'operator_context':operator_context(),'themis_required':self.themis is not None}
@@ -290,15 +407,27 @@ class Bridge:
             if type(request['planner']) is not bool or not isinstance(request['search'],str) or len(request['search'])>200:raise ValueError('INVALID_SEARCH')
             return self.catalog.list(request['search'],planner=request['planner'])
         if op=='call':return self.call(request)
+        if op=='intent.cancel':
+            if not self.themis:raise ValueError('APPROVAL_NOT_ENABLED')
+            outcome=self.themis.cancel_core_intent(request['session'],request['request_id'],request['revision'])
+            return {'request_id':request['request_id'],'outcome':outcome}
         if op=='wake.receipt':return self.wake_receipt(request['session'],request['request_id'],request['revision'])
         if op=='status':return self.status(request['session'],request['request_id'])
         if op=='legacy.events':return self.legacy_events()
         if op=='model.select':
             from core.context_tools import local_plan
+            if _bridge_local_request(request['payload']):
+                return {'kind':'chat'}
             return local_plan(request['payload'])
         if op=='model.plan':
             from .planner import next_step
+            if _bridge_local_request(request['payload']):
+                results = request['payload'].get('results') or []
+                return {'kind':'done'} if results else {'kind':'chat'}
             return next_step(request['payload'])
+        if op=='model.dialogue.v1':
+            from .planner import dialogue
+            return dialogue(request['session'],request['request'],request['context'])
         if op=='model.reply':
             from .planner import reply
             return reply(request['session'],request['request'],request['results'])
@@ -311,11 +440,19 @@ class Bridge:
         raise ValueError('BRIDGE_OPERATION_FORBIDDEN')
 
 
-def serve(root,path,allowed_uid,project,*,require_approval=False):
+def serve(root,path,allowed_uid,project,*,require_approval=False,opencode_runner=None,opencode_root=None):
+    if (opencode_runner is None)!=(opencode_root is None) or (opencode_runner is not None and not require_approval):
+        raise ValueError('OPENCODE_EXPLICIT_APPROVAL_REQUIRED')
     root=Path(root);store=Store(root)
     fd=os.open(root/'service.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
     fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    app=Bridge(store,project=project,require_approval=require_approval)
+    if opencode_runner is None:
+        app=Bridge(store,project=project,require_approval=require_approval)
+    else:
+        from .opencode_local import register_opencode
+        from .plugins import PluginSet
+        plugins=PluginSet([register_opencode(store,opencode_root,opencode_runner)])
+        app=Bridge(store,project=project,catalog=Catalog(plugins=plugins),adapters=Adapters(store,plugins=plugins),require_approval=True)
     path=Path(path);parent=path.parent.lstat()
     if parent.st_uid!=os.getuid() or not stat.S_ISDIR(parent.st_mode) or parent.st_mode&0o022:raise ValueError('PEER_DIRECTORY_UNSAFE')
     def clear_stale(selected):
@@ -327,6 +464,7 @@ def serve(root,path,allowed_uid,project,*,require_approval=False):
                 try:check.connect(str(selected))
                 except ConnectionRefusedError:selected.unlink()
                 else:raise ValueError('SOCKET_ALREADY_EXISTS')
+    stopping=threading.Event()
     def handler(owner,dispatch,limit,*,approval=False):
         slots=threading.BoundedSemaphore(limit)
         class Handler(socketserver.StreamRequestHandler):
@@ -343,6 +481,17 @@ def serve(root,path,allowed_uid,project,*,require_approval=False):
                     if approval:
                         direct=isinstance(data,dict) and (data.get('op')=='direct_wake' or data.get('choice')=='always')
                         result=dispatch(data,uid,interactive=direct and foreground_terminal(pid),desktop_pid=pid)
+                    elif isinstance(data,dict) and data.get('op') in {'model.reply','model.dialogue.v1'}:
+                        from rio_model_routing import reply_cancellation
+                        # One request per authenticated peer connection. Any
+                        # further readable data (including EOF) during reply
+                        # means the caller has left or violated that contract.
+                        poll=select.poll()
+                        poll.register(self.request,select.POLLIN|select.POLLHUP|select.POLLERR)
+                        def cancelled():
+                            return stopping.is_set() or bool(poll.poll(0))
+                        with reply_cancellation(cancelled):
+                            result=dispatch(data)
                     else:result=dispatch(data)
                     response={'ok':True,'result':result}
                     if len(encoded(response).encode())>524288:raise ValueError('RESPONSE_LIMIT')
@@ -365,10 +514,14 @@ def serve(root,path,allowed_uid,project,*,require_approval=False):
             approval_server=Server(str(approval_path),handler(os.getuid(),app.approval_dispatch,2,approval=True))
             approval_path.chmod(0o600)  # Never grant this endpoint to Core.
             threading.Thread(target=lambda:approval_server.serve_forever(poll_interval=.5),daemon=True).start()
+        def stop(*_):
+            stopping.set()
+            threading.Thread(target=server.shutdown,daemon=True).start()
         for sig in (signal.SIGTERM,signal.SIGINT):
-            signal.signal(sig,lambda *_:threading.Thread(target=server.shutdown,daemon=True).start())
+            signal.signal(sig,stop)
         server.serve_forever(poll_interval=.2)
     finally:
+        stopping.set()
         if approval_server is not None:
             approval_server.shutdown();approval_server.server_close();approval_path.unlink(missing_ok=True)
         server.server_close();path.unlink(missing_ok=True);os.close(fd)
@@ -392,7 +545,12 @@ def main():
     os.environ.setdefault('RIO_MEMORY_SHADOW_LOG',str(project/'data/memory-shadow.jsonl'))
     import rio_agent
     rio_agent.ROOT=project;rio_agent.CONFIG_PATH=project/'config/agency.yaml';rio_agent.DATA_DIR=project/'data/agency'
-    serve(Path.home()/'.local/state/rio/execution-bridge',policy['bridge_socket'],policy['core_uid'],policy['operator_project'],require_approval=args.themis)
+    from .opencode_enrollment import operating_pilot
+    home=Path.home()
+    state_root=home/'.local/state/rio/execution-bridge'
+    runner,jobs=operating_pilot(state_root,require_approval=args.themis,home=home)
+    serve(state_root,policy['bridge_socket'],policy['core_uid'],policy['operator_project'],
+          require_approval=args.themis,opencode_runner=runner,opencode_root=jobs)
 
 
 if __name__=='__main__':main()

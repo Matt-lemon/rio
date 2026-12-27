@@ -49,7 +49,9 @@ class Application:
             'suggestions.list': {'session'}, 'suggestions.claim': {'session', 'client', 'mode'},
             'suggestions.delivered': {'session', 'id', 'audio_ok', 'mode'},
             'interests.list': {'session'}, 'interests.update': {'session', 'id', 'action'},
-            'agency.ingest': {'kind', 'text', 'event_id'},
+            'work.recall': {'session', 'query', 'history'},
+            'work.recipe': {'session', 'receipt_id'},
+            'agency.ingest': {'kind', 'text', 'event_id', 'project'},
         }
         if op not in fields or set(data) - {'op'} - fields[op]:
             raise ValueError('PUBLIC_OPERATION_FORBIDDEN')
@@ -68,25 +70,52 @@ class Application:
         if op == 'catalog.describe':
             return self.task.catalog.describe(data['name'])
         if op == 'agency.ingest':
+            if 'project' in data and data['project'] != self.store.project:
+                raise ValueError('AGENCY_PROJECT_MISMATCH')
             return self.suggestions.ingest(data['kind'], data['text'], data['event_id'])
         session = data.get('session')
         if op == 'session.open' and session is None:
             session = uuid.uuid4().hex
         if not isinstance(session, str) or not re.fullmatch(r'[a-f0-9]{32}', session):
             raise ValueError('INVALID_SESSION')
-        self.store.session(session)
+        # The pollers discard conversational context; the session/project
+        # check still applies on every call, including empty event pages.
+        self.store.session(session, enrich_legacy=op not in {
+            'task.events', 'session.presence', 'session.detach', 'suggestions.claim',
+        })
         if op == 'session.open':
-            pending = self.store.rows("SELECT id,state,request FROM tasks WHERE session_id=? AND state NOT IN ('COMPLETED','FAILED','CANCELLED') ORDER BY created DESC LIMIT 10", (session,))
+            pending = self.store.rows("SELECT id,state,request FROM tasks WHERE session_id=? AND project=? AND state NOT IN ('COMPLETED','FAILED','CANCELLED') ORDER BY created DESC LIMIT 10", (session,self.store.project))
             cursor = self.store.row('SELECT COALESCE(MAX(seq),0) AS n FROM events WHERE session_id=?', (session,))['n']
             return {'session': session, 'pending': pending, 'cursor': cursor}
         if op == 'session.clear':
             # Clearing context does not erase authority or unresolved effects.
             with self.store.transaction() as db:
-                db.execute("UPDATE sessions SET messages='[]',summary='',browser='{}' WHERE id=?", (session,))
+                db.execute("UPDATE sessions SET messages='[]',summary='',browser='{}',scope='' WHERE id=?", (session,))
             self.store.event(session, None, 'SESSION_CLEARED', {})
             return {'cleared': True, 'task_history_preserved': True}
         if op == 'task.submit':
             return self.task.submit(session, data['request'])
+        if op == 'work.recipe':
+            from work_memory import WorkJournal
+            from .recipes import lookup, render
+            project = str(self.store.session(session).get('project') or self.store.project)
+            with WorkJournal.read_from_store(self.store) as journal:
+                result = lookup(journal, self.task.catalog, project=project,
+                                receipt_id=data.get('receipt_id'), now=self.store.clock())
+                return {**result, 'text': render(result)}
+        if op == 'work.recall':
+            from work_memory import WorkJournal
+            query = data.get('query', '')
+            history = data.get('history', False)
+            if not isinstance(query, str) or len(query) > 400 or type(history) is not bool:
+                raise ValueError('INVALID_WORK_QUERY')
+            project = str(self.store.session(session).get('project') or self.store.project)
+            with WorkJournal.read_from_store(self.store) as journal:
+                result = journal.recall(
+                    query, authorized_project=project, include_history=history,
+                ).as_dict()
+                result["pending"] = journal.pending_count(authorized_project=project)
+            return result
         if op == 'task.status':
             if self.wake_receipts:
                 self.wake_receipts.poll(session, data.get('id'))
@@ -140,7 +169,7 @@ class Application:
         if op == 'suggestions.delivered':
             if type(data['audio_ok']) is not bool:
                 raise ValueError('INVALID_DELIVERY_RESULT')
-            visible = self.store.row('SELECT suggestions.id FROM suggestions LEFT JOIN tasks ON tasks.id=suggestions.task_id WHERE suggestions.id=? AND (tasks.session_id=? OR suggestions.task_id LIKE ?)', (data['id'], session, 'event:%'))
+            visible = self.store.row('SELECT suggestions.id FROM suggestions LEFT JOIN tasks ON tasks.id=suggestions.task_id WHERE suggestions.id=? AND ((tasks.session_id=? AND tasks.project=?) OR (suggestions.task_id LIKE ? AND suggestions.project=?))', (data['id'], session,self.store.project, 'event:%',self.store.project))
             if not visible:
                 raise ValueError('SUGGESTION_NOT_FOUND')
             self.store.event(session, None, 'SUGGESTION_AUDIO_RESULT', {'id': data['id'], 'audio_ok': data['audio_ok'], 'mode': data.get('mode', 'voice')})

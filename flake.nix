@@ -77,12 +77,16 @@
           let rel = pkgs.lib.removePrefix ((toString ./.) + "/") (toString path);
           in if type == "directory" then
             rel == "core" || pkgs.lib.hasPrefix "core/" rel
-            || builtins.elem rel [ "examples" "tests" "tools" "tools/ci" ".github" ]
+            || builtins.elem rel [ "examples" "tests" "tools" "tools/ci" ".github"
+                                    "rust" "rust/work-contract" "rust/work-contract/src" ]
           else (pkgs.lib.hasPrefix "core/" rel && pkgs.lib.hasSuffix ".py" rel)
             || builtins.elem rel [
               "LICENSE" "main.py" "rio_core.py" "rio_voice.py" "rio_agent.py"
               "rio_memory_context.py" "rio_dubbing_client.py" "rio_dubbing_tools.py"
               "rio_dubbing_auth.py" "web_search.py" "conftest.py"
+              "work_memory.py" "rio_model_routing.py" "schema.sql" "receipt-v1.schema.json"
+              "rust/work-contract/Cargo.toml" "rust/work-contract/Cargo.lock"
+              "rust/work-contract/src/lib.rs" "rust/work-contract/src/main.rs"
               "examples/offline_demo.py"
               "tests/test_execution_core.py" "tests/test_execution_safety.py"
               "tests/test_execution_ipc.py"

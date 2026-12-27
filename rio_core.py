@@ -131,14 +131,19 @@ def completion_payload(
     }
 
 
-def stream_text(lines: Iterable[str | bytes]) -> Iterator[str]:
+def stream_text(lines: Iterable[str | bytes], *, expected_model: str | None = None) -> Iterator[str]:
     """Read OpenAI-compatible SSE content deltas from either HTTP client."""
+    completed = False
+    emitted = False
+    from rio_model_routing import ModelOutputIncomplete, check_finish_reason, check_response_model
+    model = LLM_MODEL if expected_model is None else expected_model
     for raw_line in lines:
         line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else raw_line
         if not line or not line.startswith("data:"):
             continue
         data = line[5:].strip()
         if data == "[DONE]":
+            completed = True
             break
         try:
             event = json.loads(data)
@@ -146,9 +151,17 @@ def stream_text(lines: Iterable[str | bytes]) -> Iterator[str]:
             continue
         choices = event.get("choices") or []
         if choices:
+            check_response_model(event, model)
             content = (choices[0].get("delta") or {}).get("content")
             if content:
+                emitted = True
                 yield content
+            reason = choices[0].get("finish_reason")
+            if reason is not None:
+                check_finish_reason(reason)
+                completed = True
+    if not completed or not emitted:
+        raise ModelOutputIncomplete("MODEL_OUTPUT_INCOMPLETE")
 
 
 def build_messages(

@@ -12,9 +12,10 @@ from .types import ToolResult, encoded, safe_text
 
 
 PENDING = """
-SELECT c.id,c.task_id,c.result,c.revision,c.fence,c.created,t.session_id,t.state FROM calls c
+SELECT c.id,c.task_id,c.result,c.revision,c.fence,c.created,t.session_id,t.state,
+       t.request,t.project,t.revision AS task_revision,t.tag FROM calls c
 JOIN tasks t ON t.id=c.task_id
-WHERE t.session_id=? AND (? IS NULL OR t.id=?)
+WHERE t.session_id=? AND t.project=? AND (? IS NULL OR t.id=?)
   AND ((t.state='UNKNOWN' AND t.steps=1) OR (t.state='PAUSED' AND t.steps IN (0,1)))
   AND t.direct=1 AND t.revision=0 AND c.id=t.id||'_0_0'
   AND c.name='pc.wake' AND c.args='{}' AND c.state='UNKNOWN' AND c.phase='ATTEMPTED'
@@ -46,7 +47,7 @@ class WakeReceipts:
         with self.lock:
             now = self.clock()
             self.last_read = {k:t for k,t in self.last_read.items() if t > now-60}
-            rows = store.rows(PENDING, (session,ident,ident))
+            rows = store.rows(PENDING, (session,store.project,ident,ident))
             # Old pending requests must not starve newer decisions.
             def previous(r):
                 return self.last_read.get(r['id'], float('-inf'))
@@ -77,27 +78,41 @@ class WakeReceipts:
         answer = safe_text(result.message, 8000)
         state = 'COMPLETED' if result.completed else (
             'UNKNOWN' if result.status in ('DISPATCHED','UNKNOWN') else 'FAILED')
-        with self.task.gate, store.transaction() as db:
-            # Re-evaluate after IPC. Pause, cancel, manual reconciliation and
-            # executor takeover all take precedence over a late receipt.
-            current = db.execute(PENDING, (session,row['task_id'],row['task_id'])).fetchone()
-            if not current or dict(current) != row:
-                return
-            stamp = store.clock()
-            phase = {'DISPATCHED':'ACCEPTED','UNKNOWN':'ATTEMPTED'}.get(result.status,'RESULT_CONFIRMED')
-            if phase != 'ATTEMPTED':
-                db.execute('INSERT INTO call_phases(call_id,phase,state,source,owner_token,fence,created) '
-                           'VALUES(?,?,?,?,?,?,?)',(key,phase,result.status,'THEMIS_RECEIPT',
-                                                    store.executor_token,row['fence'],stamp))
-            db.execute('UPDATE calls SET state=?,phase=?,result=?,updated=? WHERE id=?',
-                       (result.status,phase,encoded(result.public()),stamp,key))
-            db.execute('UPDATE tasks SET state=?,answer=?,updated=? WHERE id=?',
-                       (state,answer,stamp,row['task_id']))
-            store.append_turn_db(db, session,'assistant',answer)
-            for kind,payload in (
-                ('RESULT_RECONCILED',dict(request_id=key,previous_state='UNKNOWN',
-                                          previous_result=json.loads(row['result']) if row['result'] else None,
-                                          result=result.public())),
-                ('APPROVAL_RESULT',dict(request_id=key,state=state,message=answer))):
-                db.execute('INSERT INTO events(task_id,session_id,kind,payload,created) VALUES(?,?,?,?,?)',
-                           (row['task_id'],session,kind,encoded(payload),stamp))
+        try:
+            with self.task.gate, store.transaction() as db:
+                # Re-evaluate after IPC. Pause, cancel, manual reconciliation and
+                # executor takeover all take precedence over a late receipt.
+                current = db.execute(PENDING, (session,store.project,row['task_id'],row['task_id'])).fetchone()
+                if not current or dict(current) != row:
+                    return
+                stamp = store.clock()
+                phase = {'DISPATCHED':'ACCEPTED','UNKNOWN':'ATTEMPTED'}.get(result.status,'RESULT_CONFIRMED')
+                if phase != 'ATTEMPTED':
+                    db.execute('INSERT INTO call_phases(call_id,phase,state,source,owner_token,fence,created) '
+                               'VALUES(?,?,?,?,?,?,?)',(key,phase,result.status,'THEMIS_RECEIPT',
+                                                        store.executor_token,row['fence'],stamp))
+                db.execute('UPDATE calls SET state=?,phase=?,result=?,updated=? WHERE id=?',
+                           (result.status,phase,encoded(result.public()),stamp,key))
+                if state in {'COMPLETED','FAILED'}:
+                    # Reuse the ordinary Task.finish bookkeeping in this same
+                    # transaction: task state, turn, TASK_FINISHED and the
+                    # work-memory outbox row bound to that event revision.
+                    self.task.record_finish_db(db, row['task_id'], session, state,
+                                               answer, revision=row['task_revision'],operation='wake')
+                else:
+                    task_row=store.task(row['task_id'],session)
+                    store.transition_task_db(db,task_row,'wake',state,answer=answer)
+                    store.append_turn_db(db, session,'assistant',answer)
+                for kind,payload in (
+                    ('RESULT_RECONCILED',dict(request_id=key,previous_state='UNKNOWN',
+                                              previous_result=json.loads(row['result']) if row['result'] else None,
+                                              result=result.public())),
+                    ('APPROVAL_RESULT',dict(request_id=key,state=state,message=answer))):
+                    db.execute('INSERT INTO events(task_id,session_id,kind,payload,created) VALUES(?,?,?,?,?)',
+                               (row['task_id'],session,kind,encoded(payload),stamp))
+        except Exception:
+            # A failed commit leaves the receipt pending; allow immediate retry
+            # instead of waiting for the read throttle window.
+            with self.lock:
+                self.last_read.pop(key, None)
+            raise

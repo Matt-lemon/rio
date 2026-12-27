@@ -8,6 +8,7 @@ import socket
 import stat
 import struct
 import subprocess
+import time
 
 from .types import encoded
 
@@ -91,21 +92,43 @@ def grant_socket(path,uid):
 
 
 class PeerClient:
-    def __init__(self,path,owner,timeout=75):
+    def __init__(self,path,owner,timeout=75,*,cancel_event=None):
         self.path,self.owner,self.timeout=Path(path),owner,timeout
+        self.cancel_event=cancel_event
+
+    def _check_cancelled(self):
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise ValueError('MODEL_REPLY_CANCELLED')
 
     def request(self,op,**arguments):
+        # Only the independent final-reply transport is cancellable. Never
+        # attach this interruption policy to an effect or approval operation.
+        if self.cancel_event is not None and op not in {'model.reply','model.dialogue.v1'}:
+            raise ValueError('CANCELLABLE_REPLY_ONLY')
+        self._check_cancelled()
         check_socket(self.path,self.owner)
         payload=(encoded({'op':op,**arguments})+'\n').encode()
         if len(payload)>65536:raise ValueError('REQUEST_LIMIT')
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as connection:
             connection.settimeout(self.timeout);connection.connect(str(self.path))
             if peer_uid(connection)!=self.owner:raise ValueError('PEER_OWNER_CHANGED')
+            self._check_cancelled()
             connection.sendall(payload);raw=bytearray()
+            deadline=time.monotonic()+self.timeout
             while not raw.endswith(b'\n'):
-                block=connection.recv(65536)
+                self._check_cancelled()
+                if self.cancel_event is not None:
+                    remaining=deadline-time.monotonic()
+                    if remaining <= 0:raise socket.timeout('MODEL_REPLY_IPC_DEADLINE')
+                    connection.settimeout(min(.1,remaining))
+                try:
+                    block=connection.recv(65536)
+                except socket.timeout:
+                    if self.cancel_event is None:raise
+                    continue
                 if not block or len(raw)+len(block)>524288:raise ValueError('RESPONSE_LIMIT')
                 raw.extend(block)
+        self._check_cancelled()
         value=json.loads(raw)
         if value.get('ok') is not True:raise ValueError(value.get('code','PEER_UNAVAILABLE'))
         return value['result']

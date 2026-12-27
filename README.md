@@ -94,6 +94,8 @@ operator-reviewed steps; no automatic deployment/rollback manager is added here.
 - Single-host executor/task fencing and cooperating dispatch locks.
 - UNKNOWN handling that holds uncertain effects instead of blindly replaying them.
 - Existing model, memory, evidence-gate and optional voice interfaces.
+- v0.2 split Core: dialogue-first proposals, Dike-bound effects, local work
+  receipts and revalidation, with an optional Rust contract check.
 
 [Execution](docs/execution-core.md) · [Memory](docs/memory.md) · [Gate](docs/gate.md) · [Model adapter](docs/model-adapter.md) · [Security](docs/security-model.md)
 
@@ -120,4 +122,4 @@ The release gate keeps existing core tests and the existing dependency license c
 
 The execution design references [Chat On Steroids at 6d2b98a](https://github.com/totec448-spec/chat-on-steroids/tree/6d2b98a61b2125a4bbfff744cc47dd81ea0bedc9/src/main). The Python implementation does not port its Electron/ChatGPT automation or account integration. [Provenance and credits](docs/release/v0.1-third-party-provenance.md) distinguish design references, actual upstream derivatives and dependency terms.
 
-Release: **v0.1.0-architecture-preview**, published as an experimental source preview under GPL-3.0-only. [Release notes](docs/release/v0.1.0-architecture-preview.md) · [GitHub release](https://github.com/Matt-lemon/rio/releases/tag/v0.1.0-architecture-preview). This release does not approve deployment or physical-device control.
+Source version: **v0.2.0-preview** under GPL-3.0-only. [Changes, usage and limits](docs/release/v0.2.0-preview.md). This version does not approve deployment or physical-device control. The prior published preview remains available as [v0.1.0-architecture-preview](https://github.com/Matt-lemon/rio/releases/tag/v0.1.0-architecture-preview).

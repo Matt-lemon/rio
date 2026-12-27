@@ -1,6 +1,7 @@
 """Offline checks: shadow comparison must never decide the BGE response."""
 import hashlib
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import tempfile
@@ -9,6 +10,13 @@ from unittest.mock import Mock, patch
 
 from core.memory.nas_client import NasMemoryClient
 from core.memory.shadow import ShadowRecorder
+
+
+def _append_shadow_fixture(path, barrier, index):
+    with patch("core.memory.shadow.threading.Thread"):
+        recorder = ShadowRecorder("http://127.0.0.1:8767", Path(path))
+        barrier.wait(10)
+        recorder._write({"fixture":index})
 
 
 class MemoryShadowTests(unittest.TestCase):
@@ -60,7 +68,7 @@ class MemoryShadowTests(unittest.TestCase):
     def test_large_log_rotates_only_its_own_file(self):
         with tempfile.TemporaryDirectory() as directory, patch("core.memory.shadow.threading.Thread"):
             path = Path(directory) / "shadow.jsonl"
-            path.write_bytes(b"x" * (10 * 1024 ** 2 + 1))
+            path.write_bytes(b"x" * (10 * 1024 ** 2 + 1));path.chmod(0o600)
             original = hashlib.sha256(path.read_bytes()).hexdigest()
             untouched = Path(directory) / "original-memory.json"
             untouched.write_bytes(b"synthetic-preserved-memory\n")
@@ -69,6 +77,37 @@ class MemoryShadowTests(unittest.TestCase):
             recorder._write({"status": "fixture"})
             self.assertEqual(original, hashlib.sha256(path.with_suffix(".previous.jsonl").read_bytes()).hexdigest())
             self.assertEqual(before, hashlib.sha256(untouched.read_bytes()).hexdigest())
+
+
+    @unittest.skipUnless(os.name == 'posix', 'process locking tested on Linux')
+    def test_competing_processes_rotate_once_and_preserve_every_append(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/"shadow.jsonl"
+            path.write_bytes(b"x" * (10*1024**2+1));path.chmod(0o600)
+            original = hashlib.sha256(path.read_bytes()).hexdigest()
+            context = multiprocessing.get_context('fork')
+            barrier = context.Barrier(4)
+            processes = [context.Process(target=_append_shadow_fixture,args=(str(path),barrier,i)) for i in range(4)]
+            for process in processes:process.start()
+            try:
+                for process in processes:process.join(12)
+                self.assertEqual([0]*4,[process.exitcode for process in processes])
+                self.assertEqual(original,hashlib.sha256(path.with_suffix('.previous.jsonl').read_bytes()).hexdigest())
+                self.assertEqual(list(range(4)),sorted(json.loads(line)['fixture'] for line in path.read_text().splitlines()))
+            finally:
+                for process in processes:
+                    if process.is_alive():process.terminate();process.join(3)
+
+    def test_shadow_rejects_link_without_writing_target(self):
+        with tempfile.TemporaryDirectory() as directory, patch("core.memory.shadow.threading.Thread"):
+            path=Path(directory)/"shadow.jsonl"
+            target=Path(directory)/"sensitive.txt"
+            target.write_bytes(b"synthetic unrelated file");target.chmod(0o600)
+            path.symlink_to(target)
+            recorder=ShadowRecorder("http://127.0.0.1:8767",path)
+            with self.assertRaises(ValueError):
+                recorder._write({"fixture":1})
+            self.assertEqual(b"synthetic unrelated file",target.read_bytes())
 
 
 if __name__ == "__main__":
