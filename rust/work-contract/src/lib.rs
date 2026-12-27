@@ -515,10 +515,12 @@ pub mod dialogue {
         }
         for (i, _) in s.match_indices("access") {
             let tail = &s[i + 6..];
-            if let Some(c) = tail.chars().next() {
-                if c != '\n' && tail[c.len_utf8()..].starts_with("token") {
-                    return true;
-                }
+            if tail
+                .chars()
+                .next()
+                .is_some_and(|c| c != '\n' && tail[c.len_utf8()..].starts_with("token"))
+            {
+                return true;
             }
         }
         false

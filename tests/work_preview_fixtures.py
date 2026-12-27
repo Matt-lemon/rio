@@ -71,11 +71,17 @@ def json_server(responder):
 
 def chat_responder(text):
     def response(body, _index):
+        # The PC and configured routes share the selector prompt, but neither
+        # guarantees a response_format field. Only this lane returns a plan.
+        messages = body['messages']
+        selector = (not body.get('stream') and messages and messages[0]['role'] == 'system'
+                    and messages[0]['content'].startswith('너는 Rio의 도구 선택기다.'))
+        content = json.dumps({'kind': 'chat'}) if selector else text
         choice = {'finish_reason': 'stop'}
         if body.get('stream'):
-            choice['delta'] = {'content': text}
+            choice['delta'] = {'content': content}
         else:
-            choice['message'] = {'content': text}
+            choice['message'] = {'content': content}
         payload = {'model': body['model'], 'choices': [choice]}
         if body.get('stream'):
             return 'stream', f'data: {json.dumps(payload)}\n\ndata: [DONE]\n\n'

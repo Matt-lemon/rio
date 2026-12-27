@@ -10,7 +10,7 @@ from core.execution.engine import Task
 from core.execution.service import Application
 from core.execution.store import Store
 from work_preview_fixtures import (
-    SESSION, chat_responder, configure_routing, gate_service, identity,
+    SESSION, chat_responder, clean_router_state, configure_routing, gate_service, identity,
     json_server, make_core_task, memory_responder, run_request, store,
 )
 
