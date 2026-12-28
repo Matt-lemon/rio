@@ -9,6 +9,7 @@ import re
 from .types import ToolResult, encoded, validate
 from .capability import valid_output, valid_schema
 from .coding import NAME as CODING_JOB
+from .media_commands import NAMES as MEDIA_TOOLS
 
 _NAME = re.compile(r'plugin\.[a-z][a-z0-9_.-]{1,71}\Z')
 _VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+\Z')
@@ -51,7 +52,7 @@ class PluginSet:
             return ToolResult('REJECTED','등록 어댑터 규격이 달라 실행하지 않았어.',request_id=key,code='TOOL_REVISION_CHANGED')
         # Only reachable through tracked existing runner; no approval API here.
         progress.attempted('LOCAL_PLUGIN_BOUNDARY')
-        result=execute(copy.deepcopy(args),key)
+        result=execute(copy.deepcopy(args),key,progress.claim) if decl['name'] in MEDIA_TOOLS else execute(copy.deepcopy(args),key)
         if not valid_output(result,key) or (result.completed and not validate(decl['result_evidence_schema'],result.evidence)):
             # A bad result after dispatch does not imply no execution.
             return ToolResult('UNKNOWN','어댑터의 결과 규격 불일치. 다시 전송하지 않을게.',request_id=key,code='PLUGIN_RESULT_INVALID')

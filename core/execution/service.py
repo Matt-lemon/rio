@@ -48,6 +48,7 @@ class Application:
             'task.pause': {'session', 'id'}, 'task.resume': {'session', 'id'},
             'task.cancel': {'session', 'id'}, 'task.steer': {'session', 'id', 'request'},
             'task.events': {'session', 'after'}, 'tool.status': {'session', 'request_id'},
+            'task.media_display': {'session', 'ids'},
             'tool.history': {'session', 'request_id'},
             'session.presence': {'session', 'client', 'busy', 'voice_ready', 'user_input'},
             'session.detach': {'session', 'client'},
@@ -83,6 +84,11 @@ class Application:
             session = uuid.uuid4().hex
         if not isinstance(session, str) or not re.fullmatch(r'[a-f0-9]{32}', session):
             raise ValueError('INVALID_SESSION')
+        if op == 'task.media_display':
+            # A display cannot create a session or reconcile another receipt.
+            # Both scopes are checked against existing rows in the query.
+            from .media_status import core_display
+            return core_display(self.store,self.task.adapters,session,data.get('ids'))
         # These operations require session authority, not a reconstruction of
         # dialogue history. The check includes empty polls and create-on-use.
         project = self.store.session_project(session)

@@ -7,7 +7,7 @@ import re
 from .types import ToolResult, encoded
 from .lifecycle import call_binding, require_binding
 from .capability import valid_output
-from . import coding
+from . import coding, media_commands
 
 
 PHASE_RANK = {'LEGACY_UNCLASSIFIED': -1, 'PREPARED': 0, 'ATTEMPTED': 1, 'ACCEPTED': 2, 'RESULT_CONFIRMED': 3}
@@ -39,8 +39,8 @@ class ToolRunner:
                     and call.get('name', '').startswith('legacy.'))
 
     @staticmethod
-    def _confirmed_coding_result(row):
-        if (row['name'] == coding.NAME and row['phase'] == 'RESULT_CONFIRMED'
+    def _confirmed_reviewed_result(row):
+        if (row['name'] in (media_commands.NAMES | {coding.NAME}) and row['phase'] == 'RESULT_CONFIRMED'
                 and not ToolRunner.unresolved(dict(row)) and row['result']):
             return ToolResult.restore(json.loads(row['result']))
         return None
@@ -52,7 +52,7 @@ class ToolRunner:
                 raise ValueError('REQUEST_NOT_FOUND')
             if claim is not None and row['task_id'] != claim['id']:
                 raise ValueError('REQUEST_ID_CONFLICT')
-            if result is not None and (confirmed := self._confirmed_coding_result(row)) is not None:
+            if result is not None and (confirmed := self._confirmed_reviewed_result(row)) is not None:
                 return confirmed
             state = result.status if result is not None else row['state']
             if result is None and phase == 'ATTEMPTED' and state == 'PREPARED':
@@ -137,11 +137,11 @@ class ToolRunner:
                 return confirmed
         else:
             with self.store.transaction(task, running=False, revision=False) as db:
-                if name == coding.NAME:
+                if name == coding.NAME or name in media_commands.NAMES:
                     # A separate status lookup can win while the original
                     # approval-wait response is still in transit.
                     current = db.execute('SELECT * FROM calls WHERE id=?', (request_id,)).fetchone()
-                    if (confirmed := self._confirmed_coding_result(current)) is not None:
+                    if (confirmed := self._confirmed_reviewed_result(current)) is not None:
                         return confirmed
                 db.execute('UPDATE calls SET state=?,result=?,updated=? WHERE id=?',
                            (result.status, encoded(result.public()), self.store.clock(), request_id))

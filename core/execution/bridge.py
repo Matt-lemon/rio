@@ -20,6 +20,7 @@ import time
 from .adapters import Adapters
 from .catalog import Catalog
 from .engine import Task
+from . import media_commands
 from .peers import admitted_peer, foreground_terminal, grant_socket, load_policy
 from .store import Store
 from .themis_policy import approval_class, check_public_read
@@ -74,8 +75,19 @@ def _bridge_local_request(payload):
 
 
 class Bridge:
-    def __init__(self,store,*,catalog=None,adapters=None,project=None,require_approval=False):
+    def __init__(self,store,*,catalog=None,adapters=None,project=None,require_approval=False,
+                 enable_local_media=False,registrations=()):
+        if enable_local_media:
+            if not require_approval or catalog is not None or adapters is not None:
+                raise ValueError('LOCAL_MEDIA_APPROVAL_REQUIRED')
+            from .media_local import registrations as media_registrations
+            registrations = (*registrations, *media_registrations(store))
+        if registrations:
+            from .plugins import PluginSet
+            plugins = PluginSet(registrations)
+            catalog, adapters = Catalog(plugins=plugins), Adapters(store,plugins=plugins)
         self.store=store
+        self.local_media_enabled=enable_local_media
         self.catalog=catalog or Catalog()
         self.engine=Task(store,catalog=self.catalog,adapters=adapters or Adapters(store))
         self.lock=threading.RLock()
@@ -91,7 +103,7 @@ class Bridge:
 
     def result(self,row,result):
         history=self.engine.runner.history(row['request_id'],row['session_id']) if self.store.row('SELECT id FROM calls WHERE id=?',(row['request_id'],)) else None
-        value={'result':result.public(),'browser':self.snapshot(row['session_id']),'history':history}
+        value={'result':result.public(),'browser':{} if row['name'] in media_commands.NAMES else self.snapshot(row['session_id']),'history':history}
         from . import coding
         if self.themis and row['name'] == coding.NAME and result.status == 'OBSERVED':
             # Export only the original persisted proof, not a marker inferred
@@ -119,6 +131,7 @@ class Bridge:
     def call(self,request):
         from . import coding
         is_coding=request.get('name')==coding.NAME
+        is_media=isinstance(request.get('name'),str) and request['name'] in media_commands.NAMES
         if set(request)!={'op','session','name','args','revision','request_id'}|(
                 {'coding_contract','request_binding'} if is_coding else {'original_request'}):
             raise ValueError('BRIDGE_FIELDS_FORBIDDEN')
@@ -135,7 +148,12 @@ class Bridge:
         else:
             original=request['original_request']
             if not isinstance(original,str) or not 1<=len(original)<=2000:raise ValueError('PUBLIC_REQUEST_REQUIRED')
+        if is_media:
+            if self.themis is None:raise ValueError('LOCAL_MEDIA_APPROVAL_REQUIRED')
+            if (not re.fullmatch(media_commands.KEY,key) or media_commands.parse(original)!=(request['name'],request['args'])):
+                raise ValueError('EXPLICIT_COMMAND_REQUIRED')
         with self.lock:
+            if is_media:self.store.session_project(session)
             old=self.store.row('SELECT * FROM bridge_calls WHERE request_id=?',(key,))
             if old:
                 if (old['session_id'],old['name'],old['args'],old['revision'])!=(session,request['name'],encoded(request['args']),request['revision']):
@@ -156,7 +174,7 @@ class Bridge:
                     raise ValueError('APPROVAL_TARGET_UNREGISTERED')
                 if risk!='read':
                     result=self.themis.stage(request,tool)
-                    return {'result':result.public(),'browser':self.snapshot(session),'history':None}
+                    return {'result':result.public(),'browser':{} if is_media else self.snapshot(session),'history':None}
                 check_public_read(tool['name'],request['args'])
             return self._execute(request,tool)
 
@@ -165,8 +183,12 @@ class Bridge:
         tool=self.catalog.check(request['name'],request['args'],request['revision'])
         from . import coding
         exact=tool['name']==coding.NAME
+        media=tool['name'] in media_commands.NAMES
         if exact and (self.themis is None or permit is None or not coding.exact_call(request)):
             raise ValueError('CODING_APPROVAL_REQUIRED')
+        if media and (self.themis is None or permit is None
+                      or media_commands.parse(request['original_request'])!=(tool['name'],request['args'])):
+            raise ValueError('LOCAL_MEDIA_APPROVAL_REQUIRED')
         if self.themis:
             risk=approval_class(self.catalog,tool,request['args'])
             if risk=='blocked':raise ValueError('PRIVATE_READ_FORBIDDEN')
@@ -180,8 +202,10 @@ class Bridge:
             db.execute('INSERT INTO bridge_calls VALUES(?,?,?,?,?,?)',(key,session,tool['name'],encoded(request['args']),request['revision'],task_id))
         claim=self.store.claim_task(task_id);browser=self.engine.browser(session)
         result=self.engine.runner.call(claim,tool['name'],request['args'],key,request['revision'],browser)
-        self.engine.save_browser(session,browser,claim)
-        state = 'COMPLETED' if result.completed else 'FAILED' if exact and result.status=='FAILED' and result.code=='CODING_TEST_FAILED' else 'UNKNOWN'
+        if not media:self.engine.save_browser(session,browser,claim)
+        state = ('COMPLETED' if result.completed else 'FAILED' if (
+            media and result.status in {'FAILED','REJECTED'} or
+            exact and result.status=='FAILED' and result.code=='CODING_TEST_FAILED') else 'UNKNOWN')
         self.store.update_task(task_id,claim=claim,state=state,answer=result.message)
         row=self.store.row('SELECT * FROM bridge_calls WHERE request_id=?',(key,))
         return self.result(row,result)
@@ -293,8 +317,11 @@ class Bridge:
             row=self.store.row('SELECT * FROM bridge_calls WHERE request_id=?',(key,))
             if not row and self.themis:
                 result=self.themis.status(session,key)
-                return {'result':result.public(),'browser':self.snapshot(session),'history':None}
+                intent=self.themis.row(session,key)
+                media=json.loads(intent['canonical']).get('name') in media_commands.NAMES
+                return {'result':result.public(),'browser':{} if media else self.snapshot(session),'history':None}
             if not row or row['session_id']!=session:raise ValueError('REQUEST_NOT_FOUND')
+            if row['name'] in media_commands.NAMES:self.store.session_project(session)
             if not self.store.row('SELECT id FROM calls WHERE id=?',(key,)):
                 result=ToolResult('UNKNOWN','이전 중계 접수 뒤 실제 전송 여부가 미확정이야. 다시 보내지 않을게.',request_id=key)
             elif row['name']=='pc.wake' and self.themis:
@@ -397,6 +424,7 @@ class Bridge:
         fields={'health':set(),'catalog':{'search','planner'},'call':{'session','name','args','revision','request_id'}|(
                 {'coding_contract','request_binding'} if request.get('name')==CODING_JOB else {'original_request'}),
                 'wake.receipt':{'session','request_id','revision'},
+                'media.peek':{'session','requests'},
                 'intent.cancel':{'session','request_id','revision'},
                 'status':{'session','request_id'},'model.select':{'payload'},'model.plan':{'payload'},
                 'model.reply':{'session','request','results'},'model.dialogue.v1':{'session','request','context'},'research':{'query'},'legacy.events':set()}
@@ -412,6 +440,9 @@ class Bridge:
             outcome=self.themis.cancel_core_intent(request['session'],request['request_id'],request['revision'])
             return {'request_id':request['request_id'],'outcome':outcome}
         if op=='wake.receipt':return self.wake_receipt(request['session'],request['request_id'],request['revision'])
+        if op=='media.peek':
+            from .media_status import bridge_display
+            return bridge_display(self.store,self.themis,self.local_media_enabled,request['session'],request['requests'])
         if op=='status':return self.status(request['session'],request['request_id'])
         if op=='legacy.events':return self.legacy_events()
         if op=='model.select':
@@ -440,19 +471,21 @@ class Bridge:
         raise ValueError('BRIDGE_OPERATION_FORBIDDEN')
 
 
-def serve(root,path,allowed_uid,project,*,require_approval=False,opencode_runner=None,opencode_root=None):
+def serve(root,path,allowed_uid,project,*,require_approval=False,opencode_runner=None,opencode_root=None,
+          enable_local_media=False):
     if (opencode_runner is None)!=(opencode_root is None) or (opencode_runner is not None and not require_approval):
         raise ValueError('OPENCODE_EXPLICIT_APPROVAL_REQUIRED')
+    if enable_local_media and not require_approval:raise ValueError('LOCAL_MEDIA_APPROVAL_REQUIRED')
     root=Path(root);store=Store(root)
     fd=os.open(root/'service.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
     fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    if opencode_runner is None:
-        app=Bridge(store,project=project,require_approval=require_approval)
-    else:
+    registrations=()
+    if opencode_runner is not None:
         from .opencode_local import register_opencode
-        from .plugins import PluginSet
-        plugins=PluginSet([register_opencode(store,opencode_root,opencode_runner)])
-        app=Bridge(store,project=project,catalog=Catalog(plugins=plugins),adapters=Adapters(store,plugins=plugins),require_approval=True)
+        registrations=(register_opencode(store,opencode_root,opencode_runner),)
+    app=Bridge(store,project=project,
+               require_approval=require_approval,enable_local_media=enable_local_media,
+               registrations=registrations)
     path=Path(path);parent=path.parent.lstat()
     if parent.st_uid!=os.getuid() or not stat.S_ISDIR(parent.st_mode) or parent.st_mode&0o022:raise ValueError('PEER_DIRECTORY_UNSAFE')
     def clear_stale(selected):
@@ -530,7 +563,10 @@ def serve(root,path,allowed_uid,project,*,require_approval=False,opencode_runner
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--themis',action='store_true',help='Require independent operator approval for effectful calls')
+    parser.add_argument('--local-media',action='store_true',help='Explicitly enable private local media plugins (requires --themis)')
     args=parser.parse_args()
+    if args.local_media and not args.themis:
+        parser.error('--local-media requires --themis')
     policy=load_policy()
     if os.getuid()!=policy['operator_uid']:raise ValueError('OPERATOR_ACCOUNT_REQUIRED')
     from dotenv import load_dotenv
@@ -550,7 +586,7 @@ def main():
     state_root=home/'.local/state/rio/execution-bridge'
     runner,jobs=operating_pilot(state_root,require_approval=args.themis,home=home)
     serve(state_root,policy['bridge_socket'],policy['core_uid'],policy['operator_project'],
-          require_approval=args.themis,opencode_runner=runner,opencode_root=jobs)
+          require_approval=args.themis,opencode_runner=runner,opencode_root=jobs,enable_local_media=args.local_media)
 
 
 if __name__=='__main__':main()

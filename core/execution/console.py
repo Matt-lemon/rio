@@ -271,9 +271,20 @@ def run(voice, *, client=None, read_input=None, one_shot=None, approval_client=N
     client = client or CoreClient()
     from .themis_client import APPROVAL_COMMANDS, ApprovalConsole
     from .coding import INVALID_REQUEST as CODING_INPUT_ERRORS, intent as coding_intent
+    from . import media_commands, media_status
     approvals = ApprovalConsole(approval_client)
     def task_label(text, limit):
+        if media_commands.intent(text):
+            return '[로컬 미디어 요청]'
         return '[격리 코딩 요청]' if coding_intent(text) else text[:limit]
+    def media_display(ids):
+        if not ids:
+            return {}
+        try:
+            result = client.request('task.media_display', session=session, ids=ids)
+        except (ValueError, OSError):
+            return {}
+        return result if isinstance(result, dict) else {}
     try:
         _, path = saved_session()
         explicit = session is not None
@@ -323,7 +334,7 @@ def run(voice, *, client=None, read_input=None, one_shot=None, approval_client=N
                 try:
                     from core.terminal_input import read_user_input
                     raw=read_input() if read_input else read_user_input('You: ')
-                    value=raw if coding_intent(raw) else normalize_user_input(raw)
+                    value=raw if coding_intent(raw) or media_commands.intent(raw) else normalize_user_input(raw)
                 except (EOFError, KeyboardInterrupt, StopIteration):
                     value='/exit'
                 with input_gate:
@@ -383,17 +394,34 @@ def run(voice, *, client=None, read_input=None, one_shot=None, approval_client=N
                             return True
                     elif op in {'/pause', '/resume', '/cancel'}:
                         result = client.request('task.' + op[1:], session=session, **({'id': tail} if tail else {}))
-                        print('Rio:', result.get('answer') or result['state'], result['id'])
+                        answer = result.get('answer') or result['state']
+                        if media_commands.intent(result.get('request')) and (
+                                (op == '/resume' and result['state'] == 'QUEUED') or
+                                (op != '/resume' and media_status.approval_prompt(answer))):
+                            # QUEUED still carries the previous task's answer.
+                            # The normal final event will present the observed result.
+                            answer = '같은 요청의 결과를 표시할게. 다시 실행하지 않아.' if op == '/resume' else media_status.UNKNOWN
+                        print('Rio:', answer, result['id'])
                         if op == '/resume' and result['state'] == 'QUEUED':
                             active, busy = result['id'], True
                         elif result['id'] == active:
                             busy = False
                     elif op == '/tasks':
                         rows = client.request('task.status', session=session, **({'id': tail} if tail else {}))
-                        for task in [rows] if isinstance(rows, dict) else rows:
+                        rows = [rows] if isinstance(rows, dict) else rows
+                        views = media_display([t['id'] for t in rows if media_commands.intent(t['request'])
+                                               and t['state'] in {'UNKNOWN','PAUSED','WAITING_INPUT'}])
+                        for task in rows:
                             print(task['id'], task['state'], task_label(task['request'],100))
-                            if task.get('answer'):
-                                print('Rio:', task['answer'])
+                            answer = task.get('answer')
+                            if media_commands.intent(task['request']):
+                                current = views.get(task['id'])
+                                if current:
+                                    answer = current['message']
+                                elif media_status.approval_prompt(answer) or task['state']=='UNKNOWN':
+                                    answer = media_status.UNKNOWN
+                            if answer:
+                                print('Rio:', answer)
                     elif op == '/clear':
                         client.request('session.clear', session=session)
                         print('Rio: 대화 문맥은 비웠어. 실행·미확정 기록은 보존했어.')
@@ -439,7 +467,9 @@ def run(voice, *, client=None, read_input=None, one_shot=None, approval_client=N
                     client.request('session.presence', session=session, client=connection, busy=busy,
                                    voice_ready=voice_ready, user_input=True)
                 except (ValueError, OSError) as error:
-                    print('Rio:', CODING_INPUT_ERRORS.get(str(error),'요청 전달이나 상태를 확인하지 못했어. 기존 실행기로 자동 재전송하지 않을게.'))
+                    print('Rio:', {'LOCAL_MEDIA_COMMAND_REQUIRED': media_commands.HELP,
+                                   'LOCAL_MEDIA_NEW_TASK_REQUIRED': media_commands.NEW_REQUEST}.get(str(error),
+                          CODING_INPUT_ERRORS.get(str(error),'요청 전달이나 상태를 확인하지 못했어. 기존 실행기로 자동 재전송하지 않을게.')))
                     if one_shot is not None:
                         return False
             try:
@@ -448,15 +478,22 @@ def run(voice, *, client=None, read_input=None, one_shot=None, approval_client=N
                     cursor = event['seq']
                     payload = event['payload']
                     if event['kind'] == 'TASK_FINISHED':
-                        print('Rio:', payload['message'])
+                        answer = payload['message']
+                        if payload.get('local_only') and media_status.approval_prompt(answer):
+                            # Reading history is not proof that the approval is
+                            # still open. Never query for each replayed event.
+                            view = (media_display([active]).get(active) if event['task_id']==active else None)
+                            answer = view['message'] if view else media_status.UNKNOWN
+                        print('Rio:', answer)
                         if event['task_id'] == active:
-                            try:
-                                voice_ready = speak(voice,payload['message'],incoming=incoming,
-                                    exit_requested=exit_requested,input_gate=input_gate,
-                                    presence=lambda:client.request('session.presence',session=session,
-                                        client=connection,busy=True,voice_ready=False,user_input=False))
-                            except Exception:
-                                voice_ready = False
+                            if not payload.get('local_only'):
+                                try:
+                                    voice_ready = speak(voice,payload['message'],incoming=incoming,
+                                        exit_requested=exit_requested,input_gate=input_gate,
+                                        presence=lambda:client.request('session.presence',session=session,
+                                            client=connection,busy=True,voice_ready=False,user_input=False))
+                                except Exception:
+                                    voice_ready = False
                             busy = False
                             if one_shot is not None:
                                 save_cursor_if_current(path, session, cursor)

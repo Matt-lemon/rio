@@ -259,6 +259,10 @@ def _run_chat(voice) -> None:
         if not user_text.strip():
             continue
 
+        from core.execution import media_commands
+        if media_commands.intent(user_text):
+            print(media_commands.DISABLED)
+            continue
         pasted_commands = multiline_slash_commands(user_text)
         if pasted_commands & APPROVAL_COMMANDS:
             print('승인 명령은 한 줄씩 직접 입력해 줘. 여러 줄 입력은 전송하지 않았어.')

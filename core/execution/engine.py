@@ -14,7 +14,7 @@ from core.context_tools import ContextTools, SENSITIVE
 from core.terminal_input import APPROVAL_COMMANDS, multiline_slash_commands
 from core.research_browser import BrowserConversation
 from .catalog import Catalog
-from . import coding
+from . import coding, media_commands
 from .adapters import Adapters
 from .lifecycle import NativeTransitionError
 from .runner import ToolRunner
@@ -44,6 +44,9 @@ class Task:
         self._next_legacy_audit = 0.0
 
     def submit(self, session, request):
+        media = media_commands.intent(request)
+        if media and media_commands.parse(request) is None:
+            raise ValueError('LOCAL_MEDIA_COMMAND_REQUIRED')
         exact = self.coding_input(request)
         if not isinstance(request, str) or not 1 <= len(request) <= 2000 or SENSITIVE.search(request):
             raise ValueError('PUBLIC_REQUEST_REQUIRED')
@@ -51,7 +54,7 @@ class Task:
             raise ValueError('MULTILINE_APPROVAL_FORBIDDEN')
         self.store.session_project(session)
         # create_task_db enforces the same queue bound in the write transaction.
-        task = self.store.create_task(session, request, record_turn=True, exact=exact)
+        task = self.store.create_task(session, request, record_turn=not media, exact=exact)
         self.wake.set()
         return task
 
@@ -133,7 +136,15 @@ class Task:
             if task['state'] not in {'PAUSED', 'WAITING_INPUT', 'UNKNOWN'}:
                 raise ValueError('TASK_NOT_RESUMABLE')
             prefix = task['id'] + '_' + str(self.request_epoch(task)) + '_'
-            for call in self.store.calls(task['id']):
+            calls = self.store.calls(task['id'])
+            private_media = media_commands.intent(self.effective_request(task))
+            if private_media:
+                parsed = media_commands.parse(self.effective_request(task))
+                if (len(calls) != 1 or not parsed or not task['direct'] or
+                        not calls[0]['id'].startswith(prefix) or (calls[0]['name'],calls[0]['args'])!=parsed):
+                    self.store.update_task(task['id'],answer=media_commands.NEW_REQUEST)
+                    return self.store.task(task['id'])
+            for call in calls:
                 unresolved = self.runner.unresolved(call)
                 is_coding = call['name']==coding.NAME
                 if unresolved:
@@ -141,7 +152,7 @@ class Task:
                     if is_coding:
                         call = next(c for c in self.store.calls(task['id']) if c['id']==call['id'])
                 else:
-                    result = ToolResult.restore(call['result']) if is_coding and call['result'] else None
+                    result = ToolResult.restore(call['result']) if (is_coding or private_media) and call['result'] else None
                 # A status lookup can persist a confirmed result before resume.
                 # Reconcile both orders using the same terminal/outbox transaction,
                 # and never attribute an earlier correction's failure to this one.
@@ -161,7 +172,7 @@ class Task:
                     # terminal verdict for this task. Keep it for inspection.
                     self.store.update_task(task['id'],answer=coding.NEED_NEW_REQUEST)
                     return self.store.task(task['id'])
-                if unresolved:
+                if unresolved or (private_media and result is not None):
                     if not result.completed:
                         state = 'UNKNOWN' if result.status in {'PREPARED', 'IN_FLIGHT', 'UNKNOWN', 'DISPATCHED'} else 'FAILED' if result.status == 'FAILED' else 'WAITING_INPUT'
                         with self.store.transaction() as db:
@@ -191,6 +202,16 @@ class Task:
     def steer(self, session, ident, text):
         with self.gate:
             task = self.store.task(ident, session)
+            if media_commands.intent(self.effective_request(task)):
+                # An edit is not consent to a different byte stream. Withdraw
+                # the old proposal first, discard the edit, and require submit.
+                previous = self._stop(session, ident, 'CANCELLED')
+                if previous['state']=='CANCELLED':
+                    self.store.update_task(ident,answer=media_commands.NEW_REQUEST)
+                    return self.store.task(ident,session)
+                return previous
+            if media_commands.intent(text):
+                raise ValueError('LOCAL_MEDIA_NEW_TASK_REQUIRED')
             if isinstance(text,str) and text.strip() and coding.intent(self.effective_request(task)) == 'coding':
                 if coding.intent(text) == 'cancel':
                     return self._stop(session, ident, 'CANCELLED')
@@ -314,17 +335,20 @@ class Task:
         if request is None:
             request = row['request']
         reply_tag = row['tag']
-        is_work = state in {'COMPLETED','FAILED'} and meaningful_task(request, bool(db.execute(
+        private_media = media_commands.intent(request)
+        is_work = not private_media and state in {'COMPLETED','FAILED'} and meaningful_task(request, bool(db.execute(
             'SELECT 1 FROM calls WHERE task_id=? LIMIT 1', (task_id,)).fetchone()))
         if is_work:
             reply_tag = 'work'
             db.execute('UPDATE tasks SET tag=? WHERE id=?', ('work',task_id))
-        self.store.append_turn_db(db, session, 'assistant', message,
-                                  reply_tag=reply_tag, task_id=task_id)
+        if not private_media:
+            self.store.append_turn_db(db, session, 'assistant', message,
+                                      reply_tag=reply_tag, task_id=task_id)
         event_seq = db.execute('INSERT INTO events(task_id,session_id,kind,payload,created) VALUES(?,?,?,?,?)',
                    (task_id, session, 'TASK_FINISHED', json.dumps({
                         'state': finished['state'], 'message': message,
                         'task_revision': finished['revision'],
+                        **({'local_only': True} if private_media else {}),
                         **({'coding_test_event_seq': coding_proof_seq} if coding_proof_seq is not None else {}),
                    }, ensure_ascii=False), stamp)).lastrowid
         if is_work and row['project']:
@@ -512,6 +536,7 @@ class Task:
         began = self.monotonic()
         session = task['session_id']
         request = self.effective_request(task)
+        private_media = media_commands.intent(request)
         browser = self.browser(session)
         router = self.router(session)
         # All previously saved numbered results are prior-task data. Keep
@@ -534,7 +559,7 @@ class Task:
             if coding_intent=='coding' and pasted_commands:
                 self.finish(task, 'WAITING_INPUT', '여러 줄 코딩 요청에 슬래시 명령 줄이 있어 승인으로 보내지 않았어.')
                 return
-            work_reply = None if pasted_commands else self.work_local_reply(request, task)
+            work_reply = None if pasted_commands or private_media else self.work_local_reply(request, task)
             if work_reply is not None:
                 self.finish(task, 'COMPLETED', work_reply)
                 return
@@ -556,10 +581,19 @@ class Task:
                 # Completed calls under the same request survive pause/resume.
                 prefix = ident + '_' + str(self.request_epoch(task)) + '_'
                 this_revision = [c for c in calls if c['id'].startswith(prefix)]
-                session_row = self.model_session(current, request)
+                session_row = {'messages': []} if private_media else self.model_session(current, request)
                 history = session_row['messages']
                 router.scope = session_row.get('scope', '')
-                if not this_revision:
+                if private_media:
+                    if not this_revision and not calls:
+                        decision = media_commands.resolve(self.catalog, request)
+                    elif (len(this_revision)==len(calls)==1 and current['direct'] and this_revision[0]['result']
+                          and media_commands.parse(request)==(this_revision[0]['name'],this_revision[0]['args'])):
+                        decision = {'kind': 'done'}
+                    else:
+                        self.finish(task, 'WAITING_INPUT', media_commands.NEW_REQUEST)
+                        return
+                elif not this_revision:
                     from rio_model_routing import nas_scope_active
                     # Scope is a Core-owned session fact; it must not depend on
                     # the Core process having the routing env variable.
@@ -692,9 +726,8 @@ class Task:
                     from .types import MAX_ANSWER_CHARS
                     if len(message) > MAX_ANSWER_CHARS:
                         raise ValueError('MODEL_ANSWER_LIMIT')
-                    message = self.grounded_message(
-                        request, results, message, calls=this_revision
-                    )
+                    if not private_media:
+                        message = self.grounded_message(request, results, message, calls=this_revision)
                     self.finish(task, 'COMPLETED', message)
                     return
                 if kind == 'clarify':
@@ -709,6 +742,9 @@ class Task:
                     self.finish(task, 'PAUSED', '다음 도구 실행 전에 시간 한도에 도달해 저장했어. /resume으로 이어갈 수 있어.')
                     return
                 name, args = decision['name'], decision['arguments']
+                if name in media_commands.NAMES and (not private_media or not decision.get('explicit')
+                                                     or media_commands.parse(request)!=(name,args)):
+                    raise ValueError('EXPLICIT_COMMAND_REQUIRED')
                 if name==coding.NAME and (coding_intent!='coding' or not decision.get('explicit')
                                           or not coding.exact_capture(current, request, binding)
                                           or not isinstance(args,dict) or args.get('request')!=request
@@ -771,7 +807,7 @@ class Task:
                     # The user asked for this task's fresh search. Results are
                     # current-task evidence, unlike a re-open of a prior list.
                     router.protected_browser = False
-                self.save_browser(session, browser, task)
+                if not private_media:self.save_browser(session, browser, task)
                 current = self.store.task(ident)
                 if not self.store.owns(task):
                     return
@@ -909,9 +945,24 @@ class Task:
                 if payload.get('revision')==row['revision'] and payload.get('requested_state') in {'PAUSED','CANCELLED'}:
                     self._stop(row['session_id'],row['id'],payload['requested_state'])
 
+    def recover_media_approvals(self):
+        if not getattr(self.adapters,'themis',False) or not hasattr(self.adapters,'withdraw_approval'):
+            return
+        # A proposal can outlive its Core process. Withdraw or look up only;
+        # recovery never proposes, approves or resubmits a media call.
+        names = sorted(media_commands.NAMES)
+        places = ','.join('?' for _ in names)
+        for row in self.store.rows(f"""SELECT t.id,t.session_id,c.id AS call_id FROM tasks t JOIN calls c ON c.task_id=t.id
+                WHERE t.project=? AND t.state IN ('PAUSED','UNKNOWN') AND c.name IN ({places})
+                  AND c.state IN ('UNKNOWN','DISPATCHED','PREPARED','IN_FLIGHT')""", (self.store.project,*names)):
+            stopped = self._stop(row['session_id'],row['id'],'PAUSED')
+            if stopped['state']=='PAUSED':
+                self.runner.status(row['call_id'],row['session_id'])
+
     def loop(self):
         try:
             self.recover_interrupted_stops()
+            self.recover_media_approvals()
         except NativeTransitionError:
             self.stopping.set()
             raise

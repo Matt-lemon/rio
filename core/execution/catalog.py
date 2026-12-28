@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 from .builtins import builtin_contracts
+from . import media_commands
 from .pc_power import power_route
 from .themis_policy import SERVICE_TARGETS, wake_binding
 from .types import TEXT, enum, fingerprint, spec, validate
@@ -86,6 +87,7 @@ class Catalog:
                       for family in ('home', 'pc', 'dubbing')]
         if planner:
             tools = [t for t in tools if t['name'] != 'home.smartthings' and
+                     t['name'] not in media_commands.NAMES and
                      (not t['name'].startswith('spotify.timer.') or t['effect'] == 'read')]
         result = []
         for declaration in tools:
@@ -141,6 +143,8 @@ class Catalog:
 
     def resolve(self, text, browser):
         """Parse without executing. Natural and explicit commands share descriptors."""
+        if media_commands.intent(text):
+            return media_commands.resolve(self, text)
         from core.spotify import parse_spotify_request
         from core.spotify_timer import parse_timer_request, TimerParseError
         from core.home.device_controls import parse_device_request

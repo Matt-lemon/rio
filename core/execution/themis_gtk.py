@@ -11,14 +11,17 @@ gi.require_version('Gdk', '3.0')
 from gi.repository import Gdk, GLib, Gtk, Pango
 
 from .themis_client import ERROR_MESSAGES
-from .themis_desktop import coding_details
+from .themis_desktop import coding_details, media_details
 from .coding import NAME as CODING_JOB
+from .media_commands import TOOLS as MEDIA_TOOLS
 from .types import encoded
 
 APP_NAME = '디케(Dike)'
 
 NAMES = {
     CODING_JOB:'격리 코딩 작업',
+    MEDIA_TOOLS['audio']:'로컬 WAV 음량 검사', MEDIA_TOOLS['screen']:'로컬 BMP 화면 경계 검사',
+    MEDIA_TOOLS['repair']:'로컬 SRT 겹침 수정 사본 생성', MEDIA_TOOLS['verify']:'로컬 SRT 사본 재조회',
     'pc.wake':'메인 PC 켜기', 'pc.shutdown':'메인 PC 종료',
     'home.light':'조명', 'home.smartthings':'SmartThings 조명',
     'spotify.control':'음악', 'spotify.timer.cancel':'음악 정지 예약 취소',
@@ -30,7 +33,7 @@ NAMES = {
 }
 VERBS = {'on':'켜기', 'off':'끄기', 'play':'재생', 'pause':'일시정지'}
 RESULTS = {
-    'DENIED':'거절했어요. 실행하지 않았어요.', 'OBSERVED':'기기가 보고한 상태를 확인했어요.',
+    'DENIED':'거절했어요. 실행하지 않았어요.', 'OBSERVED':'도구가 관찰한 결과를 확인했어요.',
     'SUCCEEDED':'도구가 완료를 보고했어요.', 'SCHEDULED':'예약을 등록했어요.',
     'RETURNED':'도구에서 응답이 왔어요.', 'REJECTED':'실행이 차단됐어요.',
     'DISPATCHED':'전송됐어요. 결과를 기다리고 있어요.', 'FAILED':'실행에 실패했어요.',
@@ -163,14 +166,16 @@ class Prompt(Gtk.Window):
         body.add(label('메인 PC를 켤까요?' if item['title']=='pc.wake' else heading, 'title'))
         body.add(label(origin(item), 'note'))
         coding_review = item['title']==CODING_JOB and item['arguments'] is not None
-        extra = coding_details(item) if coding_review else details(item['arguments'])
+        exact_review = coding_review or 'media_scope' in item
+        extra = (coding_details(item) if coding_review else media_details(item) if 'media_scope' in item
+                 else details(item['arguments']))
         if extra:
             area = Gtk.ScrolledWindow()
             area.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-            area.set_max_content_height(240 if coding_review else 140)
+            area.set_max_content_height(240 if exact_review else 140)
             area.set_propagate_natural_height(True)
             execution = label(extra)
-            if coding_review:
+            if exact_review:
                 execution.set_selectable(True)
             area.add(execution)
             body.add(area)
