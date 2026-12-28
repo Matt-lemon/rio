@@ -7,7 +7,6 @@ from io import BytesIO
 import math
 import re
 import struct
-import sys
 import wave
 
 
@@ -42,11 +41,10 @@ def wav_levels(raw):
         if (stream.getsampwidth() != 2 or channels not in (1, 2) or not 8000 <= rate <= 96000
                 or not 1 <= count <= min(30 * rate, len(raw) // (2 * channels))):
             raise ValueError('MEDIA_FORMAT')
+        # wave returns host-order PCM, which array reads in the same order.
         samples = array('h', stream.readframes(count))
         if len(samples) != count * channels:
             raise ValueError('MEDIA_FORMAT')
-    if sys.byteorder == 'big':
-        samples.byteswap()
     return {'channels': channels, 'sample_rate_hz': rate, 'frames': count,
             'duration_ms': count * 1000 // rate, 'peak_pcm': max(map(abs, samples)),
             'rms_pcm': math.isqrt(sum(s * s for s in samples) // len(samples)),
