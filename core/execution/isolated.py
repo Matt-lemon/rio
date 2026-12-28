@@ -7,6 +7,7 @@ from pathlib import Path
 
 from core.research_browser import BrowserConversation
 from .catalog import Catalog
+from . import media_commands
 from .engine import Task
 from .lifecycle import lifecycle_mode
 from .peers import PeerClient,load_policy
@@ -24,9 +25,14 @@ class RemoteCatalog(Catalog):
 
 
 class RemoteAdapters:
-    def __init__(self,peer,store,*,themis=False,cancel_peer=None):
+    def __init__(self,peer,store,*,themis=False,cancel_peer=None,media_peer=None):
         self.peer,self.store,self.themis=peer,store,themis
         self.cancel_peer=cancel_peer or peer
+        self.media_peer=media_peer or peer
+
+    def media_peek(self,session,requests):
+        if not self.themis:return {}
+        return self.media_peer.request('media.peek',session=session,requests=requests)
 
     def withdraw_approval(self,session,call):
         # The separately authenticated Core may revoke only its own proposal.
@@ -41,6 +47,7 @@ class RemoteAdapters:
     def call_tracked(self,descriptor,args,key,browser,progress):
         from . import coding
         is_coding=descriptor['name']==coding.NAME
+        is_media=descriptor['name'] in media_commands.NAMES
         if is_coding:
             claim=progress.claim
             body=args.get('request')
@@ -54,6 +61,10 @@ class RemoteAdapters:
         else:
             request=dict(session=browser.session_id,name=descriptor['name'],args=args,
                          revision=descriptor['revision'],request_id=key,original_request=progress.claim['completion'])
+        if is_media and (not self.themis or progress.claim['session_id']!=browser.session_id
+                         or progress.claim['project']!=self.store.project
+                         or media_commands.parse(request['original_request'])!=(descriptor['name'],args)):
+            return ToolResult('REJECTED',media_commands.DISABLED,request_id=key,code='LOCAL_MEDIA_APPROVAL_REQUIRED')
         wake=self.themis and descriptor['name']=='pc.wake' and args=={}
         progress.attempted('THEMIS_WAKE_IPC_BOUNDARY' if wake else 'OPERATOR_BRIDGE_IPC_BOUNDARY')
         try:
@@ -73,6 +84,14 @@ class RemoteAdapters:
         if result.request_id!=key:raise ValueError('RESULT_ID_MISMATCH')
         if is_coding:
             coding.relay_test_pass(value, result, key)
+        if is_media:
+            from .capability import valid_output
+            from .types import validate
+            if (not valid_output(result,key) or (result.completed and (
+                    result.status not in {'OBSERVED','SUCCEEDED'} or
+                    not validate(descriptor['result_evidence_schema'],result.evidence)))):
+                raise ValueError('PLUGIN_RESULT_INVALID')
+            return result  # No browser or model context belongs to this call.
         history=value.get('history') or {}
         if any(r['phase']=='ACCEPTED' for r in history.get('transitions',[])):
             progress.accepted('BRIDGE_OBSERVED_BACKEND_RECEIPT')
@@ -88,6 +107,9 @@ class RemoteAdapters:
         if not row:raise ValueError('REQUEST_NOT_FOUND')
         value=self.peer.request('status',session=row['session_id'],request_id=key)
         result=ToolResult.restore(value['result'])
+        if name in media_commands.NAMES and (result.request_id!=key or (result.completed and
+                result.status not in {'OBSERVED','SUCCEEDED'})):
+            raise ValueError('RESULT_ID_MISMATCH')
         from . import coding
         if self.themis and name == coding.NAME:
             coding.relay_test_pass(value, result, key)
@@ -174,7 +196,8 @@ def main():
     store=Store(Path.home(),lifecycle=lifecycle_mode())
     themis=bridge_health.get('themis_required') is True
     task=Task(store,catalog=RemoteCatalog(peer),adapters=RemoteAdapters(peer,store,themis=themis,
-            cancel_peer=PeerClient(policy['bridge_socket'],policy['operator_uid'],timeout=2)),
+            cancel_peer=PeerClient(policy['bridge_socket'],policy['operator_uid'],timeout=2),
+            media_peer=PeerClient(policy['bridge_socket'],policy['operator_uid'],timeout=.35)),
         selector=lambda payload:peer.request('model.select',payload=payload),
         planner=lambda payload:peer.request('model.plan',payload=payload),
         responder=lambda session,request,results:model_reply(reply_peer,session,request,results),

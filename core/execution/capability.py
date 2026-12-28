@@ -78,6 +78,9 @@ def metadata(tool):
         pre.append('explicit_command')
     if name.startswith('plugin.'):
         pre.append('current_local_adapter_artifact')
+    from .media_commands import NAMES as MEDIA_TOOLS
+    if name in MEDIA_TOOLS:
+        pre.extend(('explicit_local_media_command', 'private_project_session_slot', 'single_operator_approval'))
     if name.startswith('registered.'):
         pre.append('current_validated_package_hash')
     if effect != 'read':
@@ -86,6 +89,7 @@ def metadata(tool):
                 'search_snippets_only' if name=='web.search' else
                 'navigation_observation_only' if effect=='navigate' else
                 'backend_receipt_or_report' if effect=='control' else
+                'verified_local_bytes' if name in MEDIA_TOOLS else
                 'workspace_result' if effect=='compute' else 'reported_observation')
     output_schema=copy.deepcopy(OUTPUT_SCHEMA)
     if 'result_evidence_schema' in tool:

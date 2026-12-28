@@ -70,6 +70,11 @@ device, or activation service.
 
 The preview uses a temporary ledger and a simulated adapter. No device connection, account setup or service installation is required. The existing console and the historical `themis` module names remain available.
 
+The optional [local media plugins](docs/rio-v02-local-media.md) measure WAV
+levels and BMP bounds, and repair SRT overlaps in a new copy that can be checked
+again. They are off by default, require one-time Dike approval per command, and
+are not registered by the protected launcher or the independent stdio Core.
+
 Public replies omit personal forms of address by default. Set `identity.user_address` in a private identity file to opt in.
 
 ## Optional pinned Nix environment

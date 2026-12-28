@@ -8,7 +8,7 @@ import re
 import secrets
 from dataclasses import dataclass
 
-from . import coding
+from . import coding, media_commands
 from .pc_power import BLOCKS, changed_power_scope
 from .themis_policy import APPROVAL_TTL as TTL, approval_class, direct_rule_scope
 from .types import ToolResult, encoded, fingerprint, safe_text
@@ -79,6 +79,14 @@ class Themis:
                 self.event(db,row,'CORE_CANCELLED_AFTER_ROLLBACK')
             # An in-flight decision may have rolled back when the Bridge died.
             # Preserve the request and deadline, but require a fresh review.
+            # Private media is stricter: no review of a proposal from a prior
+            # Bridge instance, even while its original deadline is live.
+            for row in db.execute("SELECT * FROM themis_intents WHERE state='PENDING' AND expires>?",
+                                  (self.store.clock(),)).fetchall():
+                scope = json.loads(row['canonical'])
+                if scope.get('name') in media_commands.NAMES and scope.get('media_project')==fingerprint(self.store.project):
+                    db.execute("UPDATE themis_intents SET state='CANCELLED',nonce_hash=NULL WHERE id=?", (row['id'],))
+                    self.event(db, row, 'MEDIA_CANCELLED_ON_RESTART')
             for row in db.execute("SELECT id,digest FROM themis_intents WHERE state='PENDING' AND nonce_hash IS NOT NULL").fetchall():
                 db.execute('UPDATE themis_intents SET nonce_hash=NULL WHERE id=?', (row['id'],))
                 self.event(db, row, 'REVIEW_RESET')
@@ -107,6 +115,8 @@ class Themis:
                 'risk': approval_class(self.catalog, tool, request['args']),
                 'target_binding': tool.get('target_binding'), 'origin': origin,
                 **({'artifact_sha256':tool['artifact_sha256']} if tool['name']==coding.NAME else {}),
+                **({'media_project':fingerprint(self.store.project), 'media_session':request['session'],
+                    'artifact_sha256':tool['artifact_sha256']} if tool['name'] in media_commands.NAMES else {}),
                 **({'power_route': tool['power_route']} if 'power_route' in tool else {})}
 
     def event(self, db, row, kind, actor=None, *, reviewer=None, rule_id=None):
@@ -123,7 +133,13 @@ class Themis:
         row = self.store.row('SELECT * FROM themis_intents WHERE id=?', (key,))
         if row is None:raise ValueError('APPROVAL_NOT_FOUND')
         if session is not None and row['session'] != session:raise ValueError('APPROVAL_SESSION_MISMATCH')
+        if not self.visible(row):raise ValueError('APPROVAL_NOT_FOUND')
         return row
+
+    def visible(self,row):
+        scope = json.loads(row['canonical'])
+        return (scope.get('name') not in media_commands.NAMES or
+                scope.get('media_project')==fingerprint(self.store.project))
 
     def live(self, row):
         return row['source'] == self.source and row['created'] <= self.store.clock() < row['expires']
@@ -143,6 +159,11 @@ class Themis:
                     bound = False
                 if not bound:
                     state = 'SCOPE_CHANGED'
+            if canonical.get('name') in media_commands.NAMES:
+                try:
+                    self.checked(row)
+                except (ValueError, TypeError, KeyError):
+                    state = 'SCOPE_CHANGED'
         if state:
             with self.store.transaction() as db:
                 changed=db.execute("UPDATE themis_intents SET state=?,nonce_hash=NULL WHERE id=? AND state='PENDING'",(state,row['id']))
@@ -153,6 +174,10 @@ class Themis:
     def stage(self, request, tool, origin=None):
         origin = origin or {'path': 'core-bridge', 'user_uid': None}
         if tool['name']==coding.NAME and (not coding.exact_call(request) or origin!={'path':'core-bridge','user_uid':None}):
+            raise ValueError('APPROVAL_SCOPE_CHANGED')
+        if tool['name'] in media_commands.NAMES and (
+                media_commands.parse(request.get('original_request')) != (tool['name'],request['args'])
+                or origin != {'path':'core-bridge','user_uid':None}):
             raise ValueError('APPROVAL_SCOPE_CHANGED')
         canonical = self.canonical(request, tool, origin)
         body = encoded(request)
@@ -218,7 +243,7 @@ class Themis:
             row = db.execute('SELECT * FROM themis_intents WHERE id=?',(key,)).fetchone()
             if row:
                 saved = json.loads(row['canonical'])
-                if (row['session'] != session or saved.get('revision') != revision
+                if (not self.visible(row) or row['session'] != session or saved.get('revision') != revision
                         or saved.get('origin') != {'path':'core-bridge','user_uid':None}):
                     raise ValueError('APPROVAL_NOT_FOUND')
                 if row['state'] == 'PENDING':
@@ -283,6 +308,11 @@ class Themis:
         previous = json.loads(row['canonical'])
         if coding.NAME in (previous.get('name'),request.get('name')) and not self.coding_bound(row,request,previous):
             raise ValueError('APPROVAL_SCOPE_CHANGED')
+        if previous.get('name') in media_commands.NAMES or request.get('name') in media_commands.NAMES:
+            if (media_commands.parse(request.get('original_request')) != (previous.get('name'),previous.get('arguments'))
+                    or request.get('session') != row['session'] or request.get('request_id') != row['id']
+                    or row['digest'] != fingerprint({'request':request,'canonical':previous})):
+                raise ValueError('APPROVAL_SCOPE_CHANGED')
         tool = self.catalog.check(request['name'], request['args'], request['revision'])
         if 'origin' not in previous or self.canonical(request, tool, previous['origin']) != previous:
             raise ValueError('APPROVAL_SCOPE_CHANGED')
@@ -459,7 +489,7 @@ class Themis:
                 self.event(db,row,state)
         return [self.describe(row) for row in self.store.rows(
             "SELECT * FROM themis_intents WHERE (? IS NULL OR session=?) AND source=? AND state='PENDING' AND created<=? AND expires>? ORDER BY created LIMIT 32",
-            (session, session, self.source, now, now)) if self.close_stale(row)['state'] == 'PENDING']
+            (session, session, self.source, now, now)) if self.visible(row) and self.close_stale(row)['state'] == 'PENDING']
 
     def rules(self):
         return [{**row, 'scope': json.loads(row['scope'])} for row in self.store.rows(
@@ -474,6 +504,7 @@ class Themis:
             LEFT JOIN calls c ON c.id=i.id AND i.state='CONSUMED'
             WHERE e.kind NOT IN ('PROPOSED','PREVIEWED','RECONFIRM_REQUIRED','REVIEW_RESET')
             ORDER BY e.seq DESC LIMIT 40""")
+        rows = [row for row in rows if self.visible(row)]
         for row in rows:
             data = json.loads(row.pop('canonical'))
             row['name'] = data['name']

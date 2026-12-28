@@ -6,7 +6,7 @@ import secrets
 import stat
 
 from .types import encoded, fingerprint, safe_text
-from . import coding
+from . import coding, media_commands
 
 
 def local_display():
@@ -80,12 +80,27 @@ def view(item):
     else:
         raw = encoded(args)
         redacted = safe_text(raw, 4096) != raw
+    media_scope = None
+    if canonical['name'] in media_commands.NAMES:
+        media_scope = {k:canonical.get(k) for k in ('media_project','media_session','artifact_sha256')}
+        redacted = (redacted or canonical.get('risk')!='once' or canonical.get('effect')!='compute'
+                    or media_scope['media_session']!=item['origin_session']
+                    or not all(isinstance(media_scope[k],str) and re.fullmatch(media_commands.DIGEST,media_scope[k])
+                               for k in ('media_project','artifact_sha256')))
     return {k: item[k] for k in ('request_id', 'origin_session', 'origin', 'risk', 'expires')} | {
         'title': canonical['name'], 'arguments': None if redacted else args,
         'original': safe_text(item['original_request'], 180).replace('\n', ' '),
         'eligible': item['rule_scope'] is not None,
         'binding': fingerprint({k: item[k] for k in ('request_id','origin_session','canonical','expires')}),
+        **({'media_scope':media_scope} if media_scope and not redacted else {}),
         **({'coding_scope':scope} if is_coding else {})}
+
+
+def media_details(item):
+    scope = item['media_scope']
+    return ('로컬 파일에만 적용되는 일회 요청\n프로젝트 ID: ' + scope['media_project']
+            + '\n세션: ' + scope['media_session'] + '\n플러그인 SHA256: ' + scope['artifact_sha256']
+            + '\n인자: ' + encoded(item['arguments']))
 
 
 def coding_details(item):
