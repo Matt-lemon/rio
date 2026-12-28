@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import socket
 import struct
 import subprocess
 import sys
@@ -546,19 +547,40 @@ bridge.Bridge.dispatch=guarded
 bridge.serve(root/'bridge',root/'b.sock',os.getuid(),root,require_approval=True,enable_local_media=True)
 '''
 CORE_PROCESS = r'''
-import os,sys
+import os,socket,sys
 from pathlib import Path
 from core.execution.engine import Task
 from core.execution.isolated import RemoteAdapters,RemoteCatalog
 from core.execution.peers import PeerClient
 from core.execution.service import Application,serve
 from core.execution.store import Store
-root=Path(sys.argv[1]);store=Store(root/'core')
-peer=PeerClient(root/'b.sock',os.getuid(),timeout=4)
-def no_model(*args):raise AssertionError('unexpected model route')
-task=Task(store,catalog=RemoteCatalog(peer),adapters=RemoteAdapters(peer,store,themis=True),
-          planner=no_model,selector=no_model,responder=no_model,dialogue=no_model)
-serve(store.root,root/'c.sock',application=Application(store,task),proactive=False)
+
+with socket.socket(fileno=int(sys.argv[2])) as sync:
+    sync.settimeout(15)
+
+    def checkpoint(mark):
+        sync.sendall(mark)
+        assert sync.recv(1) == mark
+
+    class CheckpointStore(Store):
+        def event(self, session, task, kind, payload, **kwargs):
+            super().event(session, task, kind, payload, **kwargs)
+            if kind == 'TOOL_RESULT' and payload['result']['code'] == 'USER_APPROVAL_REQUIRED':
+                checkpoint(b'E')  # The event is committed and readable, but finish has not run.
+                with self.lock:
+                    checkpoint(b'L')  # A concurrent best-effort display cannot read Core now.
+
+    class CheckpointTask(Task):
+        def run(self, ident):
+            super().run(ident)
+            checkpoint(b'D')  # Park the worker outside the ledger lock, including after resume.
+
+    root=Path(sys.argv[1]);store=CheckpointStore(root/'core')
+    peer=PeerClient(root/'b.sock',os.getuid(),timeout=4)
+    def no_model(*args):raise AssertionError('unexpected model route')
+    task=CheckpointTask(store,catalog=RemoteCatalog(peer),adapters=RemoteAdapters(peer,store,themis=True),
+                        planner=no_model,selector=no_model,responder=no_model,dialogue=no_model)
+    serve(store.root,root/'c.sock',application=Application(store,task),proactive=False)
 '''
 
 
@@ -577,9 +599,10 @@ def test_real_ipc_three_synthetic_inputs(tmp_path):
             time.sleep(.025)
         pytest.fail('bounded IPC wait exhausted')
 
-    def start(stack,script,sock):
-        process=subprocess.Popen([sys.executable,'-B','-u','-c',script,str(root)],env=env,
-                                 stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+    def start(stack,script,sock,control_fd=None):
+        fds=() if control_fd is None else (control_fd,)
+        process=subprocess.Popen([sys.executable,'-B','-u','-c',script,str(root),*map(str,fds)],env=env,
+                                 stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,pass_fds=fds)
         def stop():
             if process.poll() is None:
                 process.terminate()
@@ -596,18 +619,30 @@ def test_real_ipc_three_synthetic_inputs(tmp_path):
 
     with ExitStack() as stack:
         start(stack,BRIDGE_PROCESS,'b.sock')
-        core=start(stack,CORE_PROCESS,'c.sock')
+        control, child=socket.socketpair()
+        stack.enter_context(control)
+        control.settimeout(15)
+        with child:
+            core=start(stack,CORE_PROCESS,'c.sock',child.fileno())
+        stack.callback(control.close)  # Release any blocked checkpoint before stopping the child.
         operator=PeerClient(root/'approval.sock',os.getuid(),timeout=3)
         for action,raw,metric,expected in [('audio',audio()[0],'peak_pcm',32768),('screen',screen(),'changed_pixels',2),
                                           ('repair',subtitles(),'overlaps_before',2)]:
             path,cmd=stage(root/'bridge',action,raw)
             task=core.request('task.submit',session=SESSION,request=cmd)['id']
-            def pending():
-                return next((e for e in core.request('task.events',session=SESSION)
-                             if e['task_id']==task and e['kind']=='TOOL_RESULT'),None)
-            result=until(pending)['payload']['result']
-            assert result['code']=='USER_APPROVAL_REQUIRED'
+            assert control.recv(1)==b'E'
+            events=[e for e in core.request('task.events',session=SESSION) if e['task_id']==task]
+            result, = [e['payload']['result'] for e in events if e['kind']=='TOOL_RESULT']
+            assert (result['status'],result['code'],result['confirmation'])==('UNKNOWN','USER_APPROVAL_REQUIRED','NONE')
             key=result['request_id']
+            assert not any(e['kind']=='TASK_FINISHED' for e in events)
+            control.sendall(b'E')
+            assert control.recv(1)==b'L'
+            # TOOL_RESULT is history, not a guarantee that a live view is readable.
+            assert core.request('task.media_display',session=SESSION,ids=[task])=={}
+            control.sendall(b'L')
+            assert control.recv(1)==b'D'
+            assert core.request('task.status',session=SESSION,id=task)['state']=='UNKNOWN'
             assert core.request('task.media_display',session=SESSION,ids=[task])[task]['status']=='PENDING'
             assert not list(path.parent.glob('out-*'))
             review=operator.request('review',session=REVIEWER,request_id=key)
@@ -618,5 +653,11 @@ def test_real_ipc_three_synthetic_inputs(tmp_path):
                 'status':actual['status'],'message':actual['message']}
             assert core.request('tool.status',session=SESSION,request_id=key)==actual
             core.request('task.resume',session=SESSION,id=task)
-            until(lambda:core.request('task.status',session=SESSION,id=task)['state']=='COMPLETED')
+            control.sendall(b'D')
+            assert control.recv(1)==b'D'
+            assert core.request('task.status',session=SESSION,id=task)['state']=='COMPLETED'
+            starts=[e['payload']['request_id'] for e in core.request('task.events',session=SESSION)
+                    if e['task_id']==task and e['kind']=='TOOL_START']
+            assert starts==[key]
             if action=='repair':assert path.with_name('out-'+key+'.srt').read_bytes()==subtitles(fixed=True)
+            control.sendall(b'D')
