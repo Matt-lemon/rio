@@ -54,7 +54,7 @@ def build_system_prompt(identity: dict[str, Any]) -> str:
 
     name = str(identity_cfg.get("name", "")).strip()
     role = str(identity_cfg.get("role", "")).strip()
-    user_address = str(identity_cfg.get("user_address", "")).strip()
+    user_address = identity_cfg.get("user_address")
     core = identity_cfg.get("core", [])
     persona = str(personality.get("persona", "")).strip()
     tone = personality.get("tone", [])
@@ -69,8 +69,10 @@ def build_system_prompt(identity: dict[str, Any]) -> str:
     if role:
         parts.append(f"역할: {role}")
 
-    if user_address:
-        parts.append(f"사용자 호칭: {user_address}")
+    if isinstance(user_address, str) and user_address.strip():
+        parts.append(f"사용자 호칭: {user_address.strip()}")
+    else:
+        parts.append("사용자 호칭은 생략하고, 이름이나 관계를 임의로 정하지 않는다.")
 
     if core:
         parts.append("")
@@ -129,14 +131,19 @@ def completion_payload(
     }
 
 
-def stream_text(lines: Iterable[str | bytes]) -> Iterator[str]:
+def stream_text(lines: Iterable[str | bytes], *, expected_model: str | None = None) -> Iterator[str]:
     """Read OpenAI-compatible SSE content deltas from either HTTP client."""
+    completed = False
+    emitted = False
+    from rio_model_routing import ModelOutputIncomplete, check_finish_reason, check_response_model
+    model = LLM_MODEL if expected_model is None else expected_model
     for raw_line in lines:
         line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else raw_line
         if not line or not line.startswith("data:"):
             continue
         data = line[5:].strip()
         if data == "[DONE]":
+            completed = True
             break
         try:
             event = json.loads(data)
@@ -144,9 +151,17 @@ def stream_text(lines: Iterable[str | bytes]) -> Iterator[str]:
             continue
         choices = event.get("choices") or []
         if choices:
+            check_response_model(event, model)
             content = (choices[0].get("delta") or {}).get("content")
             if content:
+                emitted = True
                 yield content
+            reason = choices[0].get("finish_reason")
+            if reason is not None:
+                check_finish_reason(reason)
+                completed = True
+    if not completed or not emitted:
+        raise ModelOutputIncomplete("MODEL_OUTPUT_INCOMPLETE")
 
 
 def build_messages(

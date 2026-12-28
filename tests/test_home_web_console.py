@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from core.home.web_console import HomeConsole, HomeWebServer
+from core.home.web_console import HomeConsole, HomeWebHandler, HomeWebServer
 
 
 @pytest.fixture
@@ -43,6 +43,18 @@ def login(server):
 
 def command():
     return {"kind": "light", "target": "거실", "command": "off", "request_id": "request_001"}
+
+
+def test_home_page_renders_product_label_without_device_access():
+    handler = Mock(path="/", allowed_host=Mock(return_value=True))
+    HomeWebHandler.do_GET(handler)
+    status, body, content_type = handler.respond.call_args.args
+    assert status == 200 and content_type == "text/html; charset=utf-8"
+    assert "<title>리오 v0.2 · 집</title>" in body.decode("utf-8")
+    assert b"RIO v0.2<span>" in body
+    assert b"{{RIO_PRODUCT_VERSION}}" not in body
+    assert handler.respond.call_args.kwargs == {"session": True}
+    assert not handler.server.mock_calls
 
 
 def test_reading_page_and_inventory_never_dispatches(server):

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=디케(Dike)
+Keywords=디케;Dike;테미스;Themis;리오;승인;
+Comment=리오의 실행 요청 검토와 기억한 선택 관리
+Icon=security-high-symbolic
+Exec=/usr/bin/python3 -I -B /opt/rio-core/releases/@COMMIT@/tools/rio-runtime/nas/rio-themis.py gui
+Terminal=false
+Categories=Utility;
+StartupNotify=false

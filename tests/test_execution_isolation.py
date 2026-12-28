@@ -159,9 +159,15 @@ def test_operator_owned_policy_cannot_authorize_a_privileged_peer(tmp_path):
 
 def test_suggestion_inbox_transport_only_ingests_and_never_submits_tasks(setup):
     store,_,_,_,_=setup
-    peer=SimpleNamespace(request=Mock(return_value=[{'id':'test_event_123','kind':'note','text':'참고 자료가 있어요'}]))
+    peer=SimpleNamespace(request=Mock(return_value=[
+        {'id':'test_event_123','kind':'note','text':'참고 자료가 있어요','project':store.project},
+        {'id':'test_event_456','kind':'note','text':'다른 프로젝트 참고 자료','project':store.project+'-other'},
+        {'id':'test_event_789','kind':'note','text':'프로젝트 표식 없는 참고 자료'},
+    ]))
     suggestions=RemoteSuggestions(store,peer);suggestions.import_legacy_events()
-    assert len(store.rows('SELECT * FROM suggestions'))==1
+    assert store.rows('SELECT task_id,project FROM suggestions')==[
+        {'task_id':'event:test_event_123','project':store.project},
+    ]
     assert store.rows('SELECT * FROM tasks')==[]
     peer.request.assert_called_once_with('legacy.events')
 

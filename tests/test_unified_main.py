@@ -30,6 +30,48 @@ def runtime(monkeypatch):
     return module
 
 
+def test_product_version_does_not_select_an_execution_route(runtime, monkeypatch, capsys):
+    from core.execution import client
+
+    monkeypatch.setattr(client, 'enabled', Mock(side_effect=AssertionError('Core selected')))
+    monkeypatch.setattr(runtime, '_run_chat', Mock(side_effect=AssertionError('chat started')))
+    monkeypatch.setenv('RIO_PRODUCT_VERSION', 'v9.9')
+    with pytest.raises(SystemExit) as exit_info:
+        runtime.main(['--version'])
+    assert exit_info.value.code == 0
+    assert capsys.readouterr().out == 'Rio v0.2\n'
+
+
+def test_clean_runtime_status_shows_product_version_without_model_probe(runtime, monkeypatch, capsys):
+    monkeypatch.setattr(runtime, 'get_loaded_models', Mock(side_effect=AssertionError('model probed')))
+    runtime.print_status('', probe_models=False)
+    assert '=== Rio v0.2 Clean Runtime ===' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("evidence, needed", [
+    ("code", "코드"), ("screen", "화면"), ("file", "파일"),
+    ("device_info", "모델명"), ("memory", "기록"), (None, "자료"), ("other", "자료"),
+])
+def test_gate_requests_evidence_without_personal_address(runtime, evidence, needed):
+    reply = runtime.gate_block_reply(evidence)
+    assert needed in reply and reply.endswith("주세요.")
+    assert len(reply.split(". ")) == 2
+
+
+def test_identity_controls_address_even_with_memory(runtime):
+    from rio_memory_context import build_memory_block
+    for address in (None, "", "  "):
+        prompt = runtime.build_system_prompt({"identity": {"user_address": address}})
+        assert "호칭은 생략" in prompt
+    assert "호칭은 생략" in runtime.build_system_prompt({})
+    prompt = runtime.build_system_prompt({"identity": {"user_address": "  테스트님  "}})
+    assert "사용자 호칭: 테스트님" in prompt
+    for memories in ([], [{"content": "지난 세션에서 사용한 호칭은 예시님"}]):
+        block = build_memory_block(memories)
+        assert "호칭이나 말투를 바꾸지 않는다" in block
+        assert "사용자 호칭:" not in block
+
+
 def test_explicit_core_flag_routes_to_service_presenter_only(runtime, monkeypatch):
     from core.execution import console
     presenter = Mock(return_value=True)

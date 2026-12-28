@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 from .types import spec, enum, TEXT
+from .themis_policy import SERVICE_TARGETS
 
 def builtin_contracts():
     """Read local binding metadata only. No credentials, API calls or ledger writes."""
@@ -20,6 +21,8 @@ def builtin_contracts():
         spec('home.smartthings', '공식 SmartThings CLI에서 고정된 조명의 상태 조회 또는 명시적 1회 전원 제어.', 'control',
              target=enum('주방', '거실'), action=enum('status', 'on', 'off')),
         spec('pc.status','메인 PC 상태를 읽는다. 전원 조작은 제공하지 않는다.', 'read'),
+        spec('service.status','리오의 등록 서비스 가동 상태만 읽는다.', 'read',service=enum(*SERVICE_TARGETS)),
+        spec('disk.status','NAS 루트와 /srv 파일시스템의 총 용량과 여유 공간을 읽는다.', 'read'),
         spec('dubbing.health','기존 더빙 서버 상태만 읽는다. 서버 시작·영상 제출 아님.', 'read'),
     ]
     from core.home.smartthings_pc import read_private,PcError

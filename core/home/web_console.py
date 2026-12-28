@@ -1,6 +1,7 @@
 """Local NAS web console using existing home policies and durable command ledgers."""
 from __future__ import annotations
 
+from html import escape
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
@@ -8,6 +9,8 @@ import json
 from pathlib import Path
 import re
 import secrets
+
+from core.product_version import PRODUCT_VERSION
 
 from .device_catalog import EXCLUDED_NAMES, display_name
 from .device_controls import registry_from_environment as device_registry
@@ -169,7 +172,10 @@ class HomeWebHandler(BaseHTTPRequestHandler):
                  "/style.css": ("style.css", "text/css; charset=utf-8")}
         if self.path in files:
             filename, kind = files[self.path]
-            return self.respond(200, (STATIC/filename).read_bytes(), kind, session=self.path == "/")
+            body = (STATIC/filename).read_bytes()
+            if self.path == "/":
+                body = body.replace(b"{{RIO_PRODUCT_VERSION}}", escape(PRODUCT_VERSION).encode("ascii"))
+            return self.respond(200, body, kind, session=self.path == "/")
         if not self.authenticated():
             return self.respond(403, {"error": "SESSION_REQUIRED"})
         try:
@@ -216,7 +222,7 @@ def run_home_web(port=18445):
     if type(port) is not int or not 1024 <= port <= 65535:
         raise ValueError("Invalid web port")
     with HomeWebServer(port) as server:
-        print(f"Rio Home: http://127.0.0.1:{server.server_port}", flush=True)
+        print(f"Rio {PRODUCT_VERSION} Home: http://127.0.0.1:{server.server_port}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

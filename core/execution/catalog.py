@@ -7,6 +7,8 @@ import re
 from pathlib import Path
 
 from .builtins import builtin_contracts
+from .pc_power import power_route
+from .themis_policy import SERVICE_TARGETS, wake_binding
 from .types import TEXT, enum, fingerprint, spec, validate
 from core.browser_url import direct_url, requested_url, public_url
 
@@ -19,7 +21,9 @@ def approved_generated(item):
         return False
     if (not isinstance(contract.get('name'), str) or not re.fullmatch('[a-z][a-z0-9_]{2,63}', contract['name'])
             or not isinstance(contract.get('description'), str) or len(contract['description']) > 1000
-            or not isinstance(contract.get('input_schema'), dict)):
+            or not isinstance(contract.get('input_schema'), dict)
+            or not isinstance(contract.get('version','1.0.0'),str)
+            or not re.fullmatch('[0-9]+\\.[0-9]+\\.[0-9]+',contract.get('version','1.0.0'))):
         return False
     return (item.get('state') == 'ACTIVE' and item.get('validated') == 1
             and isinstance(item.get('hash'), str) and re.fullmatch('[a-f0-9]{64}', item['hash']) is not None
@@ -42,7 +46,9 @@ def registry_tools():
 
 
 class Catalog:
-    def __init__(self, provider=builtin_contracts, registry_provider=None):
+    def __init__(self, provider=builtin_contracts, registry_provider=None, *, plugins=None):
+        from .plugins import PluginSet
+        self.plugins = plugins if plugins is not None else PluginSet()
         self.provider = provider
         self.registry_provider = registry_provider or (registry_tools if provider is builtin_contracts else lambda: [])
 
@@ -50,13 +56,18 @@ class Catalog:
         return self.provider()
 
     def list(self, search='', *, planner=False):
-        tools = list(self.legacy().values())
+        declared=list(self.legacy().values())
+        extra=self.plugins.declarations()
+        if {t['name'] for t in declared} & {t['name'] for t in extra}:
+            raise ValueError('DUPLICATE_CAPABILITY')
+        tools = declared + extra
         for item in self.registry_provider()[:50]:
             if approved_generated(item):
                 contract = item['contract']
                 tools.append({'name': 'registered.' + contract['name'], 'description': contract['description'],
                               'effect': 'compute', 'parameters': contract['input_schema'],
-                              'package_hash': item['hash']})
+                              'package_hash': item['hash'], 'version':contract.get('version','1.0.0'),
+                              **({'backend_output_schema':contract['output_schema']} if isinstance(contract.get('output_schema'),dict) else {})})
         tools += [
             spec('spotify.timer.status', '음악 정지 예약 상태를 읽는다.', 'read'),
             spec('spotify.timer.cancel', '사용자가 요청한 음악 정지 예약을 취소한다.', 'control'),
@@ -79,7 +90,7 @@ class Catalog:
         result = []
         for declaration in tools:
             tool = copy.deepcopy(declaration)
-            tool['version'] = '1.0.0'
+            tool['version'] = tool.get('version','1.0.0') if tool['name'].startswith(('plugin.','registered.')) else '1.0.0'
             tool['permissions'] = ['workspace.compute' if tool['effect'] == 'compute' else 'device.control' if tool['effect'] == 'control' else
                                    'browser.navigate' if tool['effect'] == 'navigate' else 'external.read']
             if tool['name'].startswith('home.'):
@@ -96,6 +107,11 @@ class Catalog:
                         revisions[variable] = 'UNREADABLE'
                 revisions['execution_enabled'] = os.getenv('RIO_HOME_EXECUTION_ENABLED')
                 tool['binding_revision'] = fingerprint(revisions)
+            if tool['name'] in {'pc.wake', 'pc.shutdown'}:
+                tool['target_binding'] = wake_binding()
+                tool['power_route'] = power_route(tool['name'], tool['target_binding'])
+            from .capability import metadata
+            tool.update(metadata(tool))
             tool['revision'] = fingerprint(tool)
             if search.casefold() in (tool['name'] + ' ' + tool['description']).casefold():
                 result.append(tool)
@@ -105,12 +121,17 @@ class Catalog:
         return next((t for t in self.list() if t['name'] == name), None)
 
     def check(self, name, arguments, revision=None):
+        from .coding import NAME as CODING_JOB
         tool = self.describe(name)
-        if tool is None or not validate(tool['parameters'], arguments):
+        if tool is None or not validate(tool['parameters'], arguments, crlf=name==CODING_JOB):
             raise ValueError('TOOL_OR_ARGUMENTS_CHANGED')
         if revision is not None and revision != tool['revision']:
             raise ValueError('TOOL_REVISION_CHANGED')
         return tool
+
+    def capability(self, name, arguments, revision=None):
+        from .capability import effective
+        return effective(self, self.check(name, arguments, revision), arguments)
 
     @staticmethod
     def effect(tool, args):
@@ -127,7 +148,13 @@ class Catalog:
         from core.home.smartthings_pc import parse_pc_request
         def chosen(name, **arguments):
             return {'kind': 'tool', 'name': name, 'arguments': arguments, 'explicit': True}
+        from core.terminal_input import multiline_slash_commands
+        if multiline_slash_commands(text):
+            return {'kind': 'chat'}
         clean = text.strip()
+        from .coding import NAME as CODING_JOB, explicit_coding_request, proposal
+        if explicit_coding_request(text):
+            return proposal(text,self.describe(CODING_JOB))
         if clean.startswith('/browse url '):
             url=clean[len('/browse url '):].strip()
             return chosen('browser.open_url',url=url) if public_url(url) else {
@@ -145,6 +172,11 @@ class Catalog:
             return chosen('home.smartthings', target=direct_st[1], action=direct_st[2])
         if clean in {'/core status', '/status core'}:
             return chosen('core.status')
+        if clean in {'/disk status', '디스크 여유', '디스크 여유 공간'}:
+            return chosen('disk.status')
+        service = re.fullmatch(r'/service status ([a-z]+)', clean)
+        if service and service[1] in SERVICE_TARGETS:
+            return chosen('service.status', service=service[1])
         pc = parse_pc_request(clean)
         if pc in {'on', 'off', 'status'}:
             return chosen({'on': 'pc.wake', 'off': 'pc.shutdown', 'status': 'pc.status'}[pc])

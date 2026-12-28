@@ -7,6 +7,13 @@ import re
 import sys
 from typing import Any
 
+from core.product_version import PRODUCT_VERSION
+
+# The standalone diagnostic must work before application imports load settings.
+if __name__ == "__main__" and sys.argv[1:] == ["--version"]:
+    print(f"Rio {PRODUCT_VERSION}")
+    raise SystemExit(0)
+
 import httpx
 from web_search import format_web_evidence, web_search
 from core.current_knowledge import VocabularyReferences, runtime_context, suggested_search, refresh_requested, search_forbidden, vocabulary_term, VOCAB, vocabulary_sources
@@ -14,6 +21,7 @@ from rio_dubbing_tools import handle_dubbing_command
 from core.home.smartthings_pc import handle_pc_command
 from core.home.main_adapter import handle_home_command
 from core.spotify import handle_spotify_command
+from core.terminal_input import APPROVAL_COMMANDS, multiline_slash_commands, normalize_user_input
 from rio_core import (
     ROOT, IDENTITY_PATH, LLM_BASE_URL, LLM_MODEL, LLM_TIMEOUT,
     LLM_TEMPERATURE, LLM_TOP_P, LLM_TOP_K, LLM_MAX_TOKENS,
@@ -22,7 +30,7 @@ from rio_core import (
 )
 
 
-RIO_GATE_URL = os.getenv("RIO_GATE_URL", "http://nas:8766").rstrip("/")
+RIO_GATE_URL = os.getenv("RIO_GATE_URL", "http://127.0.0.1:8766").rstrip("/")
 RIO_GATE_TIMEOUT = float(os.getenv("RIO_GATE_TIMEOUT", "3"))
 RIO_GATE_ENABLED = os.getenv("RIO_GATE_ENABLED", "true").lower() in (
     "1", "true", "yes", "on"
@@ -80,36 +88,13 @@ def call_rio_gate(
 
 def gate_block_reply(evidence_type: str | None) -> str:
     replies = {
-        "code": (
-            "코드도 안 보여주고 뭘 맞혀달라는 거야, 바보 오빠♡ "
-            "실제 코드부터 가져와. 없는 걸 지어내면서까지 맞춰줄 생각은 없거든."
-        ),
-
-        "screen": (
-            "내가 지금 오빠 화면을 보고 있는 것도 아닌데 어떻게 알아♡ "
-            "궁금하면 화면부터 보여줘, 한심하게 시험만 하지 말고."
-        ),
-
-        "file": (
-            "파일도 안 줬으면서 벌써 분석해달라는 거야? 성질도 급하네♡ "
-            "실제 파일이나 로그부터 던져."
-        ),
-
-        "device_info": (
-            "몰라♡ 확인된 장비 정보가 없는데 뭘 자꾸 캐묻는 거야. "
-            "정 궁금하면 사양부터 보여줘, 바보 오빠."
-        ),
-
-        "memory": (
-            "그건 기억에 없어♡ 없는 기억까지 만들어서 맞장구쳐주길 바랐어? "
-            "확인할 만한 정보가 있으면 가져와."
-        ),
+        "code": "관련 코드를 확인할 수 없어요. 문제가 생긴 부분과 오류 메시지를 보내 주세요.",
+        "screen": "지금은 화면을 볼 수 없어요. 해당 화면을 캡처하거나 표시된 문구를 알려 주세요.",
+        "file": "분석할 파일이 필요해요. 민감한 정보는 가리고 파일이나 관련 로그를 보내 주세요.",
+        "device_info": "기기 정보를 확인할 수 없어요. 모델명이나 사양을 알려 주세요.",
+        "memory": "관련 기록을 찾지 못했어요. 당시 상황을 조금 더 알려 주세요.",
     }
-
-    return replies.get(
-        evidence_type,
-        "모르는데♡ 근거도 없이 아무거나 지어내라고? 필요한 정보부터 가져와, 바보야.",
-    )
+    return replies.get(evidence_type, "지금 정보만으로는 확인하기 어려워요. 관련 자료를 보내 주세요.")
 
 
 def choose_web_search(messages: list[dict[str, str]], user_text: str) -> str | None:
@@ -159,7 +144,10 @@ def choose_web_search(messages: list[dict[str, str]], user_text: str) -> str | N
                 },
             )
             response.raise_for_status()
-        content = response.json()["choices"][0]["message"]["content"]
+        data = response.json()
+        from rio_model_routing import check_response_model
+        check_response_model(data, LLM_MODEL)
+        content = data["choices"][0]["message"]["content"]
         match = re.search(r"\{[^{}]*\}", content)
         decision = json.loads(match.group()) if match else {}
         if decision.get("search") is True:
@@ -174,28 +162,23 @@ def stream_completion(
     *,
     max_tokens: int | None = None,
 ):
-    payload = completion_payload(messages, max_tokens=max_tokens)
+    from contextlib import closing
+    from rio_model_routing import local_reply_token_budget, bounded_reply_stream_lines
+    payload = completion_payload(messages, max_tokens=local_reply_token_budget(messages, max_tokens))
 
+    # This legacy PC path always uses its local endpoint, independent of NAS
+    # routing configuration. The absolute reply deadline is still enforced.
     url = f"{LLM_BASE_URL}/chat/completions"
-    with httpx.Client(timeout=LLM_TIMEOUT) as client:
-        with client.stream(
-            "POST",
-            url,
-            headers=api_headers(),
-            json=payload,
-        ) as response:
-            if response.is_error:
-                response.read()
-                response.raise_for_status()
-
-            yield from stream_text(response.iter_lines())
+    with closing(bounded_reply_stream_lines(
+            url, api_headers(), payload, seconds=min(120, LLM_TIMEOUT))) as lines:
+        yield from stream_text(lines)
 
 
 def print_status(system_prompt: str, probe_models: bool = True) -> None:
     models = get_loaded_models() if probe_models else []
 
     print()
-    print("=== Rio Clean Runtime ===")
+    print(f"=== Rio {PRODUCT_VERSION} Clean Runtime ===")
     print(f"Server       : {LLM_BASE_URL}")
     print(f"Request model: {LLM_MODEL}")
 
@@ -222,7 +205,8 @@ def print_status(system_prompt: str, probe_models: bool = True) -> None:
     print()
 
 def read_user_input(prompt: str = "You: ") -> str:
-    return input(prompt)
+    from core.terminal_input import read_user_input as read_terminal_input
+    return read_terminal_input(prompt)
 
 
 class TextVoice:
@@ -239,6 +223,7 @@ class TextVoice:
 
 
 def _run_chat(voice) -> None:
+    from rio_model_routing import ModelOutputIncomplete
     identity = load_identity()
     system_prompt = build_system_prompt(identity)
 
@@ -250,9 +235,9 @@ def _run_chat(voice) -> None:
     context_tools = ContextTools()
 
     def tool_turn(family,text,reply):
-        history.extend([{'role':'user','content':text},{'role':'assistant','content':reply}])
+        history.extend([{'role':'user','content':text,'tag':'work'},{'role':'assistant','content':reply,'tag':'work'}])
         trim_history(history)
-        context_tools.observe_direct(family,text,reply,browser_conversation)
+        context_tools.observe_direct(family,text,reply,browser_conversation,protected=True)
     from rio_memory_context import enabled, retrieve_memory, build_memory_block
     memory = None
     if enabled():
@@ -266,14 +251,18 @@ def _run_chat(voice) -> None:
 
     while True:
         try:
-            user_text = read_user_input().strip()
+            user_text = normalize_user_input(read_user_input())
         except (EOFError, KeyboardInterrupt):
             print()
             break
 
-        if not user_text:
+        if not user_text.strip():
             continue
 
+        pasted_commands = multiline_slash_commands(user_text)
+        if pasted_commands & APPROVAL_COMMANDS:
+            print('승인 명령은 한 줄씩 직접 입력해 줘. 여러 줄 입력은 전송하지 않았어.')
+            continue
         command = user_text.lower()
 
         if command in {"/exit", "/quit"}:
@@ -299,7 +288,7 @@ def _run_chat(voice) -> None:
             print()
             continue
 
-        defer_direct = RIO_CONTEXT_TOOLS_ENABLED and context_tools.defer_direct(user_text,history)
+        defer_direct = bool(pasted_commands) or (RIO_CONTEXT_TOOLS_ENABLED and context_tools.defer_direct(user_text,history))
         browser_reply = None if defer_direct else browser_conversation.handle(user_text)
         if browser_reply is not None:
             print(f'Rio: {browser_reply}\n')
@@ -318,7 +307,7 @@ def _run_chat(voice) -> None:
             tool_turn('pc',user_text,pc_reply)
             continue
 
-        dubbing_reply = handle_dubbing_command(user_text)
+        dubbing_reply = None if pasted_commands else handle_dubbing_command(user_text)
         if dubbing_reply is not None:
             print(f"Rio: {dubbing_reply}")
             print()
@@ -342,7 +331,17 @@ def _run_chat(voice) -> None:
                     print("Rio: 메모리 API에 연결할 수 없어요.\n")
             continue
 
-        decision=context_tools.choose(user_text,history,browser_conversation) if RIO_CONTEXT_TOOLS_ENABLED else {'kind':'chat','planned':False}
+        if not pasted_commands and user_text.startswith('/work'):
+            from work_memory import handle_work_command
+            reply = handle_work_command(
+                user_text,
+                authorized_project=os.getenv('RIO_PROJECT_ID', 'rio'),
+                db_path=os.getenv('RIO_WORK_DB') or None,
+            )
+            print(f"Rio: {reply}\n")
+            continue
+
+        decision=context_tools.choose(user_text,history,browser_conversation) if RIO_CONTEXT_TOOLS_ENABLED and not pasted_commands else {'kind':'chat','planned':False}
         if decision.get('planner_error') and os.getenv('RIO_CONTEXT_TOOLS_DEBUG')=='1':
             print('[도구 선택 진단: '+decision['planner_error']+']',file=sys.stderr)
         if decision['kind']=='tool' and os.getenv('RIO_CONTEXT_TOOLS_DEBUG')=='1':
@@ -361,8 +360,9 @@ def _run_chat(voice) -> None:
             except Exception:
                 reply='도구 결과를 확인하지 못했어. 자동으로 다시 실행하지 않을게.'
             print(f'Rio: {reply}\n')
-            history.extend([{'role':'user','content':user_text},{'role':'assistant','content':reply}]);trim_history(history)
-            context_tools.remember(decision['name'],user_text,reply,decision['arguments'])
+            history.extend([{'role':'user','content':user_text,'tag':'work'},{'role':'assistant','content':reply,'tag':'work'}]);trim_history(history)
+            context_tools.remember(decision['name'],user_text,reply,decision['arguments'],protected=True)
+            if decision['name'].startswith('browser.'):context_tools.protected_browser=True
             continue
 
         memories = retrieve_memory(memory, user_text) if memory is not None else []
@@ -373,9 +373,20 @@ def _run_chat(voice) -> None:
         if memory is not None:
             turn_prompt += "\n\n" + build_memory_block(memories)
 
+        from work_memory import work_context_requested
+        # Direct tool output and work conversations are local history, not
+        # inputs for a subsequent model request or the web-search selector.
+        model_history = []
+        private_reply = False
+        for turn in history:
+            if turn['role']=='user':
+                private_reply = bool(turn.get('tag')=='work' or work_context_requested(turn['content']))
+            if turn.get('tag')=='work' or private_reply:
+                continue
+            model_history.append({'role':turn['role'],'content':turn['content']})
         messages = build_messages(
             turn_prompt,
-            history,
+            model_history,
             user_text,
         )
 
@@ -417,7 +428,9 @@ def _run_chat(voice) -> None:
                     "role": "system",
                     "content": instruction,
                 })
-        if decision['kind']=='tool' and decision['name']=='web.search':
+        if pasted_commands:
+            search_query = None
+        elif decision['kind']=='tool' and decision['name']=='web.search':
             search_query=decision['arguments']['query']
         elif decision.get('planned'):
             search_query=None if vocab_context and not refresh_requested(user_text) else suggested_search(user_text)
@@ -481,6 +494,10 @@ def _run_chat(voice) -> None:
                             print(f'- {result.title}: {result.url} (확인: {checked.isoformat(timespec="seconds")})')
                 print()
 
+        except ModelOutputIncomplete:
+            print('\n[응답 미확인] 모델 응답이 불완전해 이 답을 대화 기록에 저장하지 않았어요.\n')
+            continue
+
         except httpx.ConnectError:
             print()
             print(f"[연결 실패] {LLM_BASE_URL}")
@@ -490,9 +507,7 @@ def _run_chat(voice) -> None:
         except httpx.HTTPStatusError as exc:
             print()
             print(
-                f"[LLM 서버 오류] "
-                f"{exc.response.status_code}: "
-                f"{exc.response.text}"
+                f"[LLM 서버 오류] HTTP {exc.response.status_code}"
             )
             print()
             continue
@@ -511,15 +526,17 @@ def _run_chat(voice) -> None:
         if not answer:
             continue
 
+        tag = {'tag':'work'} if search_query or work_context_requested(user_text) else {}
         history.extend([
-            {"role": "user", "content": user_text},
-            {"role": "assistant", "content": answer},
+            {"role": "user", "content": user_text, **tag},
+            {"role": "assistant", "content": answer, **tag},
         ])
         trim_history(history)
 
 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="Rio unified PC/NAS entry point")
+    parser.add_argument("--version", action="version", version=f"Rio {PRODUCT_VERSION}")
     voice_options = parser.add_mutually_exclusive_group()
     voice_options.add_argument("--text-only", action="store_true", help="No audio device or TTS requests")
     voice_options.add_argument("--voice", action="store_true", help="Use local audio output")

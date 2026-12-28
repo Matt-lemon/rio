@@ -25,6 +25,7 @@ class OfficialCliTransport(SmartThingsPcTransport):
         self.binding = binding
         self.root = Path(root)
         self.control_enabled = control_enabled is True
+        self._wake_once = None
         self.runner = runner
         if not self.root.is_absolute() or not re.fullmatch(r"[a-f0-9]{64}", expected_sha256):
             raise PcError("CLI_CONFIG_INVALID")
@@ -64,14 +65,27 @@ class OfficialCliTransport(SmartThingsPcTransport):
         except OSError:
             raise PcError("CLI_DIRECTORY_UNSAFE") from None
 
+    @property
+    def wake_armed(self):
+        return self._wake_once is not None
+
+    def arm_one_wake(self, before_send):
+        """Per-controller Bridge guard. Never enable generic CLI writes or off."""
+        if self.control_enabled or self.wake_armed or not callable(before_send):
+            raise PcError("INVALID_OPERATION")
+        self._wake_once = before_send
+
     def request(self, suffix="", *, on=False, command=None):
         if command is not None and (command not in {"on", "off"} or on):
             raise PcError("INVALID_OPERATION")
         operation = "on" if on else command
         if suffix not in {"", "/status", "/commands"} or (suffix == "/commands") != (operation is not None):
             raise PcError("INVALID_OPERATION")
+        guard = None
         if operation is not None and not self.control_enabled:
-            raise PcError("CLI_CONTROL_DISABLED")
+            if operation != "on" or not self.wake_armed:
+                raise PcError("CLI_CONTROL_DISABLED")
+            guard, self._wake_once = self._wake_once, None
         identity = self.binding["device_id"]
         if suffix == "":
             cli_args = ["devices", identity, "--json", "--output", "/out/result.json"]
@@ -103,6 +117,8 @@ class OfficialCliTransport(SmartThingsPcTransport):
                 args.extend(["--env", key + "=" + value])
             args += ["--workdir", "/tmp", "--entrypoint", "/opt/smartthings",
                      "python:3.14-slim", *cli_args]
+            if guard is not None and guard() is not True:
+                raise PcError("PC_WAKE_SCOPE_CHANGED")
             try:
                 completed = self.runner(args, input=b"", stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, timeout=30, check=False)
