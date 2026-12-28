@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import fcntl
 import grp
 import io
@@ -207,6 +208,24 @@ def idle_check():
         finally:db.close()
 
 
+PRODUCT_VERSION_SOURCE = 'core/product_version.py'
+
+
+def archived_product_version(source):
+    # Read the reviewed archive literal; never import archived code as root.
+    try:
+        tree = ast.parse(source, filename=PRODUCT_VERSION_SOURCE)
+    except (SyntaxError, ValueError):
+        raise ValueError('PRODUCT_VERSION_LITERAL_REQUIRED') from None
+    statements = tree.body[1:] if ast.get_docstring(tree) is not None else tree.body
+    if len(statements) == 1 and isinstance(node := statements[0], ast.Assign):
+        if (len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == 'PRODUCT_VERSION' and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str) and re.fullmatch(r'v[0-9]+\.[0-9]+', node.value.value)):
+            return node.value.value
+    raise ValueError('PRODUCT_VERSION_LITERAL_REQUIRED')
+
+
 def source_release(commit, source_project=None):
     source = PROJECT if source_project is None else Path(source_project).resolve()
     if source_project is not None:
@@ -233,6 +252,13 @@ def source_release(commit, source_project=None):
     if changed.strip():raise ValueError('REVIEWED_CORE_SOURCE_CHANGED')
     data=as_operator(['/usr/bin/git','-C',str(source),'archive','--format=tar',commit,'--',*files]).stdout
     if len(data)>32*1024*1024:raise ValueError('SOURCE_LIMIT')
+    marker={'commit':commit,'files':len(files)}
+    if PRODUCT_VERSION_SOURCE in files:
+        with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+            member=archive.getmember(PRODUCT_VERSION_SOURCE)
+            if not member.isfile() or not 0 < member.size <= 4096:
+                raise ValueError('PRODUCT_VERSION_LITERAL_REQUIRED')
+            marker['product_version']=archived_product_version(archive.extractfile(member).read())
     parent=root_directory('/opt/rio-core');releases=root_directory(parent/'releases')
     target=releases/commit
     if target.exists():raise ValueError('RELEASE_ALREADY_EXISTS')
@@ -246,7 +272,7 @@ def source_release(commit, source_project=None):
             else:
                 destination.parent.mkdir(parents=True,exist_ok=True,mode=0o755)
                 destination.write_bytes(archive.extractfile(member).read());destination.chmod(0o644)
-    root_file(target/'RELEASE.json',json.dumps({'commit':commit,'files':len(files)}).encode())
+    root_file(target/'RELEASE.json',json.dumps(marker).encode())
     return target
 
 

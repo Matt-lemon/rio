@@ -59,7 +59,7 @@ def test_both_languages_reject_invalid(monkeypatch, native_bin, field,value):
     r=receipt();r[field]=value
     for mode in ("python","rust"):
         monkeypatch.setenv("RIO_WORK_CONTRACT_MODE",mode)
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="Rust work contract rejected input" if mode == "rust" else None):
             wm.encode_receipt(r)
 
 
@@ -67,7 +67,8 @@ def test_unexpected_fields_rejected(monkeypatch,native_bin):
     r=receipt();r["raw_output"]="SYNTHETIC"
     for mode in ("python","rust"):
         monkeypatch.setenv("RIO_WORK_CONTRACT_MODE",mode)
-        with pytest.raises(ValueError): wm.encode_receipt(r)
+        with pytest.raises(ValueError, match="Rust work contract rejected input" if mode == "rust" else None):
+            wm.encode_receipt(r)
 
 
 def test_binary_failure_does_not_fallback_or_publish(monkeypatch,tmp_path):
@@ -94,15 +95,61 @@ def test_shadow_mismatch_fail_closed(monkeypatch):
 def test_native_process_receives_no_environment_secrets(monkeypatch,native_bin):
     monkeypatch.setenv("RIO_WORK_CONTRACT_MODE","rust")
     monkeypatch.setenv("SYNTHETIC_SECRET_ENV","not for child")
+    if os.name == 'nt':
+        import ctypes
+        from core.execution.windows_state import system_directory, windows_directory
+        system, windows = ctypes.create_unicode_buffer(32768), ctypes.create_unicode_buffer(32768)
+        assert 0 < system_directory(system, len(system)) < len(system)
+        assert 0 < windows_directory(windows, len(windows)) < len(windows)
+        expected_env, expected_cwd = {'SystemRoot': windows.value, 'PATH': system.value}, system.value
+    else:
+        expected_env, expected_cwd = {"PATH":"/usr/bin:/bin","LANG":"C.UTF-8"}, "/"
     original=subprocess.run
     def inspect(*args,**kwargs):
-        assert kwargs["env"]=={"PATH":"/usr/bin:/bin","LANG":"C.UTF-8"}
-        assert kwargs["cwd"]=="/"
+        assert args == ([str(native_bin)],)
+        assert kwargs["env"]==expected_env
+        assert kwargs["cwd"]==expected_cwd
         assert kwargs.get("shell",False) is False
         assert kwargs["timeout"]==3
+        if os.name == 'nt':
+            with pytest.raises(PermissionError), native_bin.open('r+b'):
+                pass  # non-truncating: even opening a writer is forbidden during launch
         return original(*args,**kwargs)
     monkeypatch.setattr(subprocess,"run",inspect)
     wm.encode_receipt(receipt())
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows NTFS pin and file identity')
+def test_windows_contract_rejects_missing_pin_unprotected_root_and_hardlinks(tmp_path, monkeypatch, native_bin):
+    import shutil
+    from core.execution.windows_state import private_root
+
+    pin = os.environ['RIO_WORK_CONTRACT_RUST_SHA256']
+    monkeypatch.setenv('RIO_WORK_CONTRACT_MODE', 'rust')
+    monkeypatch.setattr(subprocess, 'run', lambda *a, **k: pytest.fail('unsafe image reached launch'))
+    monkeypatch.delenv('RIO_WORK_CONTRACT_RUST_SHA256')
+    with pytest.raises(ValueError, match='WINDOWS_NATIVE_PIN_REQUIRED'):
+        wm.encode_receipt(receipt())
+    monkeypatch.setenv('RIO_WORK_CONTRACT_RUST_SHA256', '0' * 64)
+    with pytest.raises(ValueError, match='WINDOWS_NATIVE_PIN_REQUIRED'):
+        wm.encode_receipt(receipt())
+    monkeypatch.setenv('RIO_WORK_CONTRACT_RUST_SHA256', pin)
+
+    unprotected = tmp_path / 'unprotected'
+    unprotected.mkdir()
+    image = unprotected / native_bin.name
+    shutil.copyfile(native_bin, image)
+    monkeypatch.setenv('RIO_WORK_CONTRACT_RUST_BIN', str(image))
+    with pytest.raises(ValueError, match='PRIVATE_STATE_REQUIRED'):
+        wm.encode_receipt(receipt())
+
+    with private_root(tmp_path / 'linked') as root:
+        image = root / native_bin.name
+        shutil.copyfile(native_bin, image)
+        os.link(image, root / 'second-name.exe')
+        monkeypatch.setenv('RIO_WORK_CONTRACT_RUST_BIN', str(image))
+        with pytest.raises(ValueError, match='PRIVATE_STATE_REQUIRED'):
+            wm.encode_receipt(receipt())
 
 
 def test_rust_writes_same_receipt_and_keeps_python_replay(monkeypatch,native_bin):

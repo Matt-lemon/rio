@@ -1,10 +1,12 @@
 """Single-lane goal execution, independent of a connected terminal."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from core.browser_url import requested_url, public_url
 
 import json
 import re
+import sys
 import threading
 import time
 
@@ -14,6 +16,7 @@ from core.research_browser import BrowserConversation
 from .catalog import Catalog
 from . import coding
 from .adapters import Adapters
+from .lifecycle import NativeTransitionError
 from .runner import ToolRunner
 from .types import ToolResult, fingerprint, safe_text
 from . import planner as models
@@ -21,7 +24,8 @@ from . import planner as models
 
 class Task:
     def __init__(self, store, catalog=None, adapters=None, *, planner=models.next_step,
-                 responder=models.reply, selector=None, dialogue=None, monotonic=time.monotonic):
+                 responder=models.reply, selector=None, dialogue=None, monotonic=time.monotonic,
+                 ready_idle_publication=False, pace_legacy_audit=False):
         self.store = store
         self.executor_token = store.activate_executor()
         self.catalog = catalog or Catalog()
@@ -34,6 +38,10 @@ class Task:
         self.stopping = threading.Event()
         self.gate = threading.RLock()
         self._next_work_memory_tick = 0.0
+        self._ready_idle_publication = ready_idle_publication
+        self._work_memory_error_until = 0.0
+        self._pace_legacy_audit = pace_legacy_audit
+        self._next_legacy_audit = 0.0
 
     def submit(self, session, request):
         exact = self.coding_input(request)
@@ -41,9 +49,8 @@ class Task:
             raise ValueError('PUBLIC_REQUEST_REQUIRED')
         if multiline_slash_commands(request) & APPROVAL_COMMANDS:
             raise ValueError('MULTILINE_APPROVAL_FORBIDDEN')
-        self.store.session(session)
-        if len(self.store.rows("SELECT id FROM tasks WHERE state IN ('QUEUED','RUNNING') LIMIT 16")) >= 16:
-            raise ValueError('TASK_QUEUE_FULL')
+        self.store.session_project(session)
+        # create_task_db enforces the same queue bound in the write transaction.
         task = self.store.create_task(session, request, record_turn=True, exact=exact)
         self.wake.set()
         return task
@@ -83,18 +90,19 @@ class Task:
                     pending = [dict(c) for c in db.execute("SELECT * FROM calls WHERE task_id=? AND effect!='read'",
                                                            (task['id'],)) if self.runner.unresolved(dict(c))]
                 uncertain = '작업을 멈췄지만 디케 승인 철회 또는 전송 여부는 아직 확인하지 못했어. 다시 보내지 않을게.'
+                stopped = self.store.transition_task_db(
+                    db, task, 'stop', 'UNKNOWN' if pending else state,
+                    observation={'target': state, 'withdrawal_pending': bool(pending)},
+                    **({'answer': uncertain} if pending else {}))
                 if pending:
-                    self.store.transition_task_db(db,task,'stop','UNKNOWN',answer=uncertain)
                     db.execute('INSERT INTO events(task_id,session_id,kind,payload,created) VALUES(?,?,?,?,?)',
                                (task['id'],session,'TASK_STOP_REQUESTED',json.dumps({'requested_state':state,
-                                'request_ids':[call['id'] for call in pending],'revision':task['revision']+1},ensure_ascii=False),self.store.clock()))
+                                'request_ids':[call['id'] for call in pending],'revision':stopped['revision']},ensure_ascii=False),self.store.clock()))
                 else:
-                    self.store.transition_task_db(db,task,'stop',state)
-                if not pending:
                     db.execute('INSERT INTO events(task_id,session_id,kind,payload,created) VALUES(?,?,?,?,?)',
-                               (task['id'],session,'TASK_STOPPED',json.dumps({'state':state,
+                               (task['id'],session,'TASK_STOPPED',json.dumps({'state':stopped['state'],
                                 'message':'다음 단계는 멈췄어. 이미 전송된 요청의 취소나 원상복구를 뜻하지는 않아.'},ensure_ascii=False),self.store.clock()))
-                    return self.store.task(task['id'])
+                    return stopped
             outcomes = []
             for call in pending:
                 try:
@@ -108,14 +116,16 @@ class Task:
                       if revoked else uncertain)
             with self.store.transaction() as db:
                 current = self.store.task(task['id'], session)
-                if current['revision'] != task['revision']+1 or current['state'] != 'UNKNOWN':
+                if current['revision'] != stopped['revision'] or current['state'] != 'UNKNOWN':
                     # Never record a stale withdrawal as the new revision's outcome.
                     return current
-                self.store.transition_task_db(db,current,'stop_result',final_state,answer=answer)
+                resolved = self.store.transition_task_db(
+                    db, current, 'stop_result', final_state, answer=answer,
+                    observation={'target': state, 'revoked': revoked})
                 db.execute('INSERT INTO events(task_id,session_id,kind,payload,created) VALUES(?,?,?,?,?)',
                            (task['id'],session,'TASK_STOPPED' if revoked else 'TASK_STOP_UNCERTAIN',
-                            json.dumps({'state':final_state,'message':answer,'withdrawals':outcomes},ensure_ascii=False),self.store.clock()))
-            return self.store.task(task['id'])
+                            json.dumps({'state':resolved['state'],'message':answer,'withdrawals':outcomes},ensure_ascii=False),self.store.clock()))
+            return resolved
 
     def resume(self, session, ident=None):
         with self.gate:
@@ -143,6 +153,8 @@ class Task:
                     with self.store.transaction() as db:
                         self.record_finish_db(db,task['id'],session,'FAILED',safe_answer(result.message),
                                               revision=task['revision'],request=self.effective_request(task),operation='resume')
+                    if self._ready_idle_publication:
+                        self.wake.set()  # committed outbox from a request thread
                     return self.store.task(task['id'])
                 if is_coding and result is not None and result.status=='FAILED' and result.code=='CODING_TEST_FAILED':
                     # A failure without the current request binding is not a
@@ -153,7 +165,8 @@ class Task:
                     if not result.completed:
                         state = 'UNKNOWN' if result.status in {'PREPARED', 'IN_FLIGHT', 'UNKNOWN', 'DISPATCHED'} else 'FAILED' if result.status == 'FAILED' else 'WAITING_INPUT'
                         with self.store.transaction() as db:
-                            self.store.transition_task_db(db,task,'resume',state,answer=result.message)
+                            self.store.transition_task_db(db,task,'resume',state,answer=result.message,
+                                                          observation={'status': result.status})
                         return self.store.task(task['id'])
                 elif call['state'] not in {'SUCCEEDED', 'OBSERVED', 'RETURNED', 'SCHEDULED'}:
                     self.store.update_task(task['id'], answer='이전 단계는 실행 완료가 아니야. 같은 명령을 재전송하지 않고, 수정한 요청을 기다릴게.')
@@ -231,7 +244,7 @@ class Task:
     def browser(self, session):
         browser = BrowserConversation()
         browser.session_id = session
-        saved = self.store.session(session)['browser']
+        saved = self.store.session(session, enrich_legacy=False)['browser']
         age = self.store.clock() - saved.get('checked_at', 0)
         if 0 <= age < 600:
             browser.results = saved.get('results', [])
@@ -246,7 +259,7 @@ class Task:
 
     def router(self, session):
         router = ContextTools(catalog_provider=lambda: {t['name']: t for t in self.catalog.list(planner=True)})
-        router.scope = self.store.session(session).get('scope', '')
+        router.scope = self.store.session(session, enrich_legacy=False).get('scope', '')
         if self.selector is not None:
             router.planner = self.selector
         # Only structured, successful outcomes ground implicit follow-up targets.
@@ -298,43 +311,43 @@ class Task:
                         (task_id, session, 'TEST_RUN', json.dumps(proofs[0]), stamp)).lastrowid
         finished = self.store.transition_task_db(db,row,operation,state,answer=message)
         from work_memory import meaningful_task
-        call_count = db.execute('SELECT COUNT(*) FROM calls WHERE task_id=?',
-                                (task_id,)).fetchone()[0]
         if request is None:
-            request = row['request'] if row else ''
-        reply_tag = row['tag'] if row else ''
-        if state in {'COMPLETED','FAILED'} and meaningful_task(request, bool(call_count)):
+            request = row['request']
+        reply_tag = row['tag']
+        is_work = state in {'COMPLETED','FAILED'} and meaningful_task(request, bool(db.execute(
+            'SELECT 1 FROM calls WHERE task_id=? LIMIT 1', (task_id,)).fetchone()))
+        if is_work:
             reply_tag = 'work'
             db.execute('UPDATE tasks SET tag=? WHERE id=?', ('work',task_id))
         self.store.append_turn_db(db, session, 'assistant', message,
                                   reply_tag=reply_tag, task_id=task_id)
-        db.execute('INSERT INTO events(task_id,session_id,kind,payload,created) VALUES(?,?,?,?,?)',
+        event_seq = db.execute('INSERT INTO events(task_id,session_id,kind,payload,created) VALUES(?,?,?,?,?)',
                    (task_id, session, 'TASK_FINISHED', json.dumps({
-                        'state': state, 'message': message,
-                        'task_revision': row['revision'] if row else revision,
+                        'state': finished['state'], 'message': message,
+                        'task_revision': finished['revision'],
                         **({'coding_test_event_seq': coding_proof_seq} if coding_proof_seq is not None else {}),
-                   }, ensure_ascii=False), stamp))
-        if state in {'COMPLETED', 'FAILED'} and row is not None:
-            if row['project'] and meaningful_task(request, bool(call_count)):
-                terminal_event = db.execute(
-                    "SELECT seq,task_id,session_id,payload FROM events WHERE task_id=? AND kind='TASK_FINISHED' "
-                    "ORDER BY seq DESC LIMIT 1", (task_id,)
-                ).fetchone()
-                event_seq = terminal_event['seq']
-                db.execute(
-                    'INSERT INTO work_memory_outbox_v1(project,task_id,event_seq,task_revision,state) '
-                    "VALUES(?,?,?,?,'PENDING') ON CONFLICT(project,task_id,event_seq) DO NOTHING",
-                    (row['project'], task_id, event_seq, row['revision']),
-                )
-                from .lifecycle import snapshot, require_outbox_binding
-                payload = json.loads(terminal_event['payload'])
-                outbox = db.execute("SELECT project,task_id,event_seq,task_revision,state FROM work_memory_outbox_v1 "
-                                    "WHERE project=? AND task_id=? AND event_seq=?", (row['project'],task_id,event_seq)).fetchone()
-                if outbox is None:
-                    raise ValueError('OUTBOX_BINDING_MISMATCH')
-                require_outbox_binding(snapshot(finished),
-                    {"task_id":terminal_event['task_id'],"session_id":terminal_event['session_id'],
-                     "seq":event_seq,"state":payload['state'],"revision":payload['task_revision']},dict(outbox))
+                   }, ensure_ascii=False), stamp)).lastrowid
+        if is_work and row['project']:
+            terminal_event = db.execute(
+                "SELECT seq,task_id,session_id,payload FROM events WHERE seq=? AND kind='TASK_FINISHED'", (event_seq,)
+            ).fetchone()
+            if terminal_event is None:
+                raise ValueError('OUTBOX_BINDING_MISMATCH')
+            db.execute(
+                'INSERT INTO work_memory_outbox_v1(project,task_id,event_seq,task_revision,state) '
+                "VALUES(?,?,?,?,'PENDING') ON CONFLICT(project,task_id,event_seq) DO NOTHING",
+                (row['project'], task_id, event_seq, row['revision']),
+            )
+            from .lifecycle import snapshot, require_outbox_binding
+            payload = json.loads(terminal_event['payload'])
+            outbox = db.execute("SELECT project,task_id,event_seq,task_revision,state FROM work_memory_outbox_v1 "
+                                "WHERE project=? AND task_id=? AND event_seq=?", (row['project'],task_id,event_seq)).fetchone()
+            if outbox is None:
+                raise ValueError('OUTBOX_BINDING_MISMATCH')
+            require_outbox_binding(snapshot(finished),
+                {"task_id":terminal_event['task_id'],"session_id":terminal_event['session_id'],
+                 "seq":event_seq,"state":payload['state'],"revision":payload['task_revision']},
+                dict(outbox), self.store.lifecycle_pipe)
 
     def finish(self, task, state, message):
         from .types import safe_answer
@@ -768,6 +781,9 @@ class Task:
                     state = 'UNKNOWN' if result.status in {'UNKNOWN', 'DISPATCHED'} else 'WAITING_INPUT' if result.status in {'NEED_INPUT', 'PREVIEW'} else 'FAILED'
                     self.finish(task, state, result.message)
                     return
+        except NativeTransitionError:
+            # Do not turn a backend failure into a different attempted finish.
+            raise
         except Exception as error:
             if not self.store.owns(task):
                 return
@@ -797,38 +813,85 @@ class Task:
                     message += '\n\n이미 확인한 검색 요약은 남길게. 본문을 읽은 것은 아니야.\n' + searches[-1]['message']
             self.finish(task, 'WAITING_INPUT', message)
         finally:
-            current = self.store.task(ident)
             # Never charge an old planner's elapsed time to a newer correction.
-            if self.store.owns(task, running=False):
+            if not isinstance(sys.exc_info()[1], NativeTransitionError) and self.store.owns(task, running=False):
+                current = self.store.task(ident)
                 try:
                     self.store.update_task(ident, claim=task, running=False, elapsed=current['elapsed'] + self.monotonic() - began)
                 except ValueError as error:
                     if str(error) not in {'EXECUTOR_FENCED', 'TASK_FENCED'}:
                         raise
 
-    def work_memory_tick(self, *, project=None, force=False):
+    def _foreground_work_exists(self):
+        return self.store.row("SELECT 1 FROM tasks WHERE project=? AND state IN ('QUEUED','RUNNING') LIMIT 1",
+                              (self.store.project,)) is not None
+
+    def work_memory_tick(self, *, project=None, force=False, _ready_idle=False):
         """Only the Core worker writes the outbox; foreground tasks win."""
         if self.stopping.is_set():
             return
         now = self.monotonic()
-        if not force and now < self._next_work_memory_tick:
-            return
-        self._next_work_memory_tick = now + 1.0
+        if _ready_idle:
+            if now < self._work_memory_error_until:
+                return
+        else:
+            if not force and now < self._next_work_memory_tick:
+                return
+            self._next_work_memory_tick = now + 1.0
         from work_memory import process_pending, audit_legacy_receipts
         try:
-            audit_legacy_receipts(self.store, limit=10)
-            if project is None:
-                due = self.store.row("SELECT project FROM work_memory_outbox_v1 WHERE state='PENDING' AND next_attempt<=? ORDER BY event_seq LIMIT 1", (self.store.clock(),))
-                project = due['project'] if due else self.store.project
-            return process_pending(self.store, project=project, limit=1)
+            guard = self.store.lock if _ready_idle else nullcontext()
+            with guard:
+                if _ready_idle:
+                    if self.stopping.is_set() or self._foreground_work_exists():
+                        return
+                    if not self._pace_legacy_audit and now < self._next_work_memory_tick and not self.store.row(
+                            "SELECT 1 FROM work_memory_outbox_v1 WHERE state='PENDING' AND next_attempt<=? LIMIT 1",
+                            (self.store.clock(),)):
+                        return
+                    self._next_work_memory_tick = now + 1.0
+                # Modern due work doesn't need a full old-projection audit
+                # before each receipt. Pace it independently, with the same
+                # bounded repair and read-time re-derivation for late evidence.
+                paced = _ready_idle and self._pace_legacy_audit
+                if (not paced or now >= self._next_legacy_audit) and (
+                        not _ready_idle or self.store.row('SELECT 1 FROM work_memory_v1 LIMIT 1')):
+                    audit_legacy_receipts(self.store, limit=10)
+                    if paced:
+                        self._next_legacy_audit = self.monotonic() + 1.0
+            with guard:
+                # The audit is not part of a receipt write. Yield the lock
+                # and recheck arrivals after it, then publish at most one.
+                if _ready_idle and (self.stopping.is_set() or self._foreground_work_exists()):
+                    return
+                if project is None:
+                    due = self.store.row("SELECT project FROM work_memory_outbox_v1 WHERE state='PENDING' AND next_attempt<=? ORDER BY event_seq LIMIT 1", (self.store.clock(),))
+                    if _ready_idle and not due:
+                        return
+                    project = due['project'] if due else self.store.project
+                result = process_pending(self.store, project=project, limit=1)
+            # While idle, a completed publication (or a durably deferred
+            # attempt) permits another tick immediately. The worker loop
+            # checks foreground tasks and shutdown again before every item.
+            # Forced recall still processes only one item and keeps its pace.
+            if not force and (result['processed'] or result['failed']):
+                self._next_work_memory_tick = now
+            return result
         except ValueError as error:
             if str(error) in {"EXECUTOR_FENCED", "TASK_FENCED"}:
                 self.stopping.set()
                 raise
             # No raw record or external error payload is logged.
+            if _ready_idle:
+                self._work_memory_error_until = now + 1.0
         except Exception:
             self._next_work_memory_tick = now + 30.0
+            self._work_memory_error_until = self._next_work_memory_tick
         return None
+
+    def _publish_ready_while_idle(self):
+        """Opt-in standalone scheduler: an empty tick never defers a due receipt."""
+        return self.work_memory_tick(_ready_idle=True)
 
     def recover_interrupted_stops(self):
         # Only an unacknowledged withdrawal is continued after executor
@@ -847,12 +910,25 @@ class Task:
                     self._stop(row['session_id'],row['id'],payload['requested_state'])
 
     def loop(self):
-        self.recover_interrupted_stops()
-        while not self.stopping.is_set():
+        try:
+            self.recover_interrupted_stops()
+        except NativeTransitionError:
+            self.stopping.set()
+            raise
+        while True:
+            if self._ready_idle_publication:
+                # Clear before reading durable work, never between the empty
+                # read and the wait: arrivals there must wake the next pass.
+                self.wake.clear()
+            if self.stopping.is_set():
+                return
             row = self.store.row("SELECT id FROM tasks WHERE state='QUEUED' AND project=? ORDER BY created LIMIT 1", (self.store.project,))
             if row:
                 try:
                     self.run(row['id'])
+                except NativeTransitionError:
+                    self.stopping.set()
+                    raise
                 except ValueError as error:
                     if str(error) != 'EXECUTOR_FENCED':
                         raise
@@ -860,11 +936,15 @@ class Task:
                     return
             else:
                 try:
-                    self.work_memory_tick()
+                    result = (self._publish_ready_while_idle() if self._ready_idle_publication
+                              else self.work_memory_tick())
+                    if result and (result['processed'] or result['failed']):
+                        continue
                 except ValueError as error:
                     if str(error) == 'EXECUTOR_FENCED':
                         self.stopping.set()
                         return
                     raise
                 self.wake.wait(0.5)
-                self.wake.clear()
+                if not self._ready_idle_publication:
+                    self.wake.clear()

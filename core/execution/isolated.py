@@ -8,6 +8,7 @@ from pathlib import Path
 from core.research_browser import BrowserConversation
 from .catalog import Catalog
 from .engine import Task
+from .lifecycle import lifecycle_mode
 from .peers import PeerClient,load_policy
 from .proactive import Suggestions
 from .service import Application,serve
@@ -170,7 +171,7 @@ def main():
     reply_peer=PeerClient(policy['bridge_socket'],policy['operator_uid'],timeout=MODEL_REPLY_IPC_TIMEOUT)
     bridge_health=wait_for_bridge(policy['bridge_socket'],policy['operator_uid'],source_revision())
     inspected['bridge_uid']=bridge_health['process_uid'];inspected['operator_context']=bridge_health['operator_context']
-    store=Store(Path.home())
+    store=Store(Path.home(),lifecycle=lifecycle_mode())
     themis=bridge_health.get('themis_required') is True
     task=Task(store,catalog=RemoteCatalog(peer),adapters=RemoteAdapters(peer,store,themis=themis,
             cancel_peer=PeerClient(policy['bridge_socket'],policy['operator_uid'],timeout=2)),

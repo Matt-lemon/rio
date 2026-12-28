@@ -7,6 +7,13 @@ import re
 import sys
 from typing import Any
 
+from core.product_version import PRODUCT_VERSION
+
+# The standalone diagnostic must work before application imports load settings.
+if __name__ == "__main__" and sys.argv[1:] == ["--version"]:
+    print(f"Rio {PRODUCT_VERSION}")
+    raise SystemExit(0)
+
 import httpx
 from web_search import format_web_evidence, web_search
 from core.current_knowledge import VocabularyReferences, runtime_context, suggested_search, refresh_requested, search_forbidden, vocabulary_term, VOCAB, vocabulary_sources
@@ -171,7 +178,7 @@ def print_status(system_prompt: str, probe_models: bool = True) -> None:
     models = get_loaded_models() if probe_models else []
 
     print()
-    print("=== Rio Clean Runtime ===")
+    print(f"=== Rio {PRODUCT_VERSION} Clean Runtime ===")
     print(f"Server       : {LLM_BASE_URL}")
     print(f"Request model: {LLM_MODEL}")
 
@@ -529,6 +536,7 @@ def _run_chat(voice) -> None:
 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="Rio unified PC/NAS entry point")
+    parser.add_argument("--version", action="version", version=f"Rio {PRODUCT_VERSION}")
     voice_options = parser.add_mutually_exclusive_group()
     voice_options.add_argument("--text-only", action="store_true", help="No audio device or TTS requests")
     voice_options.add_argument("--voice", action="store_true", help="Use local audio output")

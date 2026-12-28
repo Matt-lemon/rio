@@ -1,11 +1,12 @@
-"""P4 lifecycle metadata contract; no model text, adapter calls, or DB writes.
+"""P4 metadata rules and the selectable native transition backend.
 
-Python owns the SQLite transaction. The optional native oracle independently
-checks transition/claim/idempotency bindings before any authoritative mutation.
+Only the Store commits. Neither the oracle nor the planner can write SQLite
+or invoke adapters; they receive only bounded lifecycle metadata.
 """
 from __future__ import annotations
 
 import hashlib
+from contextlib import contextmanager
 import json
 import os
 import subprocess
@@ -112,62 +113,165 @@ def _pairs(items):
     return result
 
 
-def compare_native(request, expected):
+class NativeTransitionError(ValueError):
+    """A selected transition backend failed. Do not retry it as a task outcome."""
+
+
+def lifecycle_mode():
+    """Service configuration, not a field an IPC caller can set."""
+    return os.getenv("RIO_LIFECYCLE_MODE", "python")
+
+
+@contextmanager
+def _native_command():
+    if os.name == 'nt':
+        from .windows_state import lifecycle_executable
+        with lifecycle_executable(os.getenv('RIO_WORK_CONTRACT_RUST_BIN', ''),
+                                  os.getenv('RIO_WORK_CONTRACT_RUST_SHA256', '')) as config:
+            yield config
+    else:
+        from work_memory import verify_native_binary
+        yield verify_native_binary(), '/', {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
+
+
+def windows_lifecycle_pipe(mode):
+    if os.name != 'nt' or mode == 'python':
+        return None
+    from .lifecycle_pipe import LifecyclePipe
+    from .windows_state import lifecycle_executable, lifecycle_job
+    path = os.getenv('RIO_WORK_CONTRACT_RUST_BIN', '')
+    digest = os.getenv('RIO_WORK_CONTRACT_RUST_SHA256', '')
+    return LifecyclePipe(lambda: lifecycle_executable(path, digest), lifecycle_job)
+
+
+def _native_request(request, pipe=None):
+    wire = encoded(request).encode("utf-8")
+    if len(wire) > 16384:
+        raise ValueError()
+
+    def decode(raw):
+        out = json.loads(raw, object_pairs_hook=_pairs)
+        if (not isinstance(out, dict) or out.get("ok") is not True
+                or out.get("input_sha256") != hashlib.sha256(wire).hexdigest()):
+            raise ValueError()
+        if request['kind'] == 'plan':
+            if (set(out) != {'ok', 'after', 'input_sha256'}
+                    or (out['after'] is not None and not _bound(request['before'], out['after']))):
+                raise ValueError()
+        elif set(out) != {'ok', 'allowed', 'input_sha256'} or type(out['allowed']) is not bool:
+            raise ValueError()
+        return out
+
+    if pipe is not None:
+        return pipe.request(wire, decode)
+    with _native_command() as (binary, cwd, env):
+        res = subprocess.run([str(binary), "--lifecycle-v1"],
+                             input=wire, capture_output=True, timeout=3, check=False,
+                             cwd=cwd, env=env)
+    if res.returncode or len(res.stdout) > 1024:
+        raise ValueError()
+    return decode(res.stdout)
+
+
+def compare_native(request, expected, pipe=None):
     if os.getenv("RIO_LIFECYCLE_RUST_SHADOW") != "1":
         return
-    from work_memory import verify_native_binary
     try:
-        wire = encoded(request).encode("utf-8")
-        if len(wire) > 16384:
-            raise ValueError()
-        res = subprocess.run([str(verify_native_binary()), "--lifecycle-v1"],
-                             input=wire, capture_output=True, timeout=3, check=False,
-                             cwd="/", env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
-        if res.returncode or len(res.stdout) > 512:
-            raise ValueError()
-        out = json.loads(res.stdout, object_pairs_hook=_pairs)
-        if (not isinstance(out, dict) or set(out) != {"ok", "allowed", "input_sha256"}
-                or out["ok"] is not True or out["allowed"] is not expected
-                or out["input_sha256"] != hashlib.sha256(wire).hexdigest()):
+        out = _native_request(request, pipe)
+        if out["allowed"] is not expected:
             raise ValueError()
     except (OSError, subprocess.TimeoutExpired, TypeError, ValueError, UnicodeError) as exc:
         raise ValueError("LIFECYCLE_SHADOW_MISMATCH") from exc
 
 
-def require_transition(action, before, after, executor):
+def native_transition(before, executor, decision, pipe=None):
+    if not valid_snapshot(before) or not _counter(executor) or not executor:
+        raise NativeTransitionError("INVALID_TASK_TRANSITION")
+    try:
+        out = _native_request({"kind": "plan", "before": before, "executor": executor,
+                               "decision": decision}, pipe)
+        return out["after"]
+    except (OSError, subprocess.TimeoutExpired, TypeError, ValueError, UnicodeError) as exc:
+        raise NativeTransitionError("LIFECYCLE_RUST_ERROR") from exc
+
+
+def preflight_native_transition(pipe=None):
+    # Protocol check before opening/migrating a DB or fencing a previous owner.
+    before = dict(id="preflight", project="preflight", session_id="preflight", state="QUEUED",
+                  revision=0, owner_token=0, fence=0)
+    if native_transition(before, 1, {"action": "claim"}, pipe) != dict(before, state="RUNNING", owner_token=1, fence=1):
+        raise NativeTransitionError("LIFECYCLE_RUST_ERROR")
+
+
+def select_transition(mode, operation, before, state, executor, observation, pipe=None):
+    if mode != "python":
+        decision = {"action": operation}
+        if operation in {"stop", "stop_result"}:
+            if observation is None:
+                raise NativeTransitionError("INVALID_TASK_TRANSITION")
+            decision.update(observation)
+        elif operation == "resume":
+            if observation:
+                decision = {"action": "resume_status", **observation}
+            else:
+                action = {"QUEUED": "resume_ready", "FAILED": "resume_failure"}.get(state)
+                if action is None:
+                    raise NativeTransitionError("INVALID_TASK_TRANSITION")
+                decision["action"] = action
+        elif operation in {"finish", "wake"}:
+            decision["outcome"] = state
+        native = native_transition(before, executor, decision, pipe)
+        if mode == "rust":
+            if native is None:
+                raise NativeTransitionError("INVALID_TASK_TRANSITION")
+            return native
+
+    after = dict(before, state=state)
+    if operation == "claim":
+        after["owner_token"] = executor
+        after["fence"] += 1
+    elif operation in {"stop", "steer"}:
+        after["revision"] += 1
+    if mode == "shadow" and native != (after if transition_valid(operation, before, after, executor) else None):
+        raise NativeTransitionError("LIFECYCLE_SHADOW_MISMATCH")
+    require_transition(operation, before, after, executor, pipe)
+    return after
+
+
+def require_transition(action, before, after, executor, pipe=None):
     allowed = transition_valid(action, before, after, executor)
     compare_native({"kind": "transition", "action": action, "before": before,
-                    "after": after, "executor": executor}, allowed)
+                    "after": after, "executor": executor}, allowed, pipe)
     if not allowed:
         raise ValueError("INVALID_TASK_TRANSITION")
 
 
-def require_claim(current, claim, project, executor, running, revision):
+def require_claim(current, claim, project, executor, running, revision, pipe=None):
     allowed = claim_valid(current, claim, project, executor, running, revision)
     compare_native({"kind": "claim", "current": current, "claim": claim,
                     "project": project, "executor": executor, "running": running,
-                    "revision": revision}, allowed)
+                    "revision": revision}, allowed, pipe)
     if not allowed:
         raise ValueError("TASK_FENCED")
 
 
-def require_binding(old, new):
+def require_binding(old, new, pipe=None):
     allowed = binding_valid(old, new)
-    compare_native({"kind": "idempotency", "old": old, "new": new}, allowed)
+    compare_native({"kind": "idempotency", "old": old, "new": new}, allowed, pipe)
     if not allowed:
         raise ValueError("REQUEST_ID_CONFLICT")
 
 
-def require_approval_binding(old, new):
+def require_approval_binding(old, new, pipe=None):
     # Bind the frozen intent to the exact request and canonical digest again
     # inside the consuming transaction, not just at preview time.
     allowed = binding_valid(old, new)
-    compare_native({"kind":"idempotency","old":old,"new":new}, allowed)
+    compare_native({"kind":"idempotency","old":old,"new":new}, allowed, pipe)
     if not allowed:
         raise ValueError("APPROVAL_SCOPE_CHANGED")
 
 
-def require_outbox_binding(task, event, outbox):
+def require_outbox_binding(task, event, outbox, pipe=None):
     expected = (valid_snapshot(task) and task["state"] in {"COMPLETED","FAILED"}
                 and event["task_id"] == task["id"] and event["session_id"] == task["session_id"]
                 and event["state"] == task["state"] and _counter(event["revision"]) and event["revision"] == task["revision"]
@@ -175,6 +279,6 @@ def require_outbox_binding(task, event, outbox):
                 and _counter(outbox["event_seq"]) and _counter(outbox["task_revision"])
                 and outbox == {"project":task["project"],"task_id":task["id"],"event_seq":event["seq"],
                                "task_revision":task["revision"],"state":"PENDING"})
-    compare_native({"kind":"outbox","task":task,"event":event,"outbox":outbox}, expected)
+    compare_native({"kind":"outbox","task":task,"event":event,"outbox":outbox}, expected, pipe)
     if not expected:
         raise ValueError("OUTBOX_BINDING_MISMATCH")

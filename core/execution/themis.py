@@ -398,7 +398,8 @@ class Themis:
             raise ValueError('APPROVAL_SCOPE_CHANGED')
         require_approval_binding(
             call_binding(key,row['session'],'themis.approval',encoded(saved),row['digest'],'approval'),
-            call_binding(request['request_id'],request['session'],'themis.approval',encoded(request),permit.digest,'approval'))
+            call_binding(request['request_id'],request['session'],'themis.approval',encoded(request),permit.digest,'approval'),
+            self.store.lifecycle_pipe)
         scope = self.describe(row)['rule_scope']
         rule_id = permit.rule_id
         if scope and db.execute('SELECT id FROM themis_denials WHERE scope=? AND revoked IS NULL',

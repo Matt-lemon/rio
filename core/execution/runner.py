@@ -91,7 +91,8 @@ class ToolRunner:
                     raise ValueError('REQUEST_ID_CONFLICT')
                 require_binding(
                     call_binding(old['id'],old['task_id'],old['name'],old['args'],old['revision'],old['effect']),
-                    call_binding(request_id,task['id'],name,encoded(arguments),old['revision'] if opaque else revision,effect))
+                    call_binding(request_id,task['id'],name,encoded(arguments),old['revision'] if opaque else revision,effect),
+                    self.store.lifecycle_pipe)
                 if opaque:
                     return ToolResult('UNKNOWN', '과거 응답은 실행 결과의 증거가 아니야. 원본을 보존하고 재전송하지 않을게.', request_id=request_id)
                 return ToolResult.restore(json.loads(old['result'])) if old['result'] else ToolResult(

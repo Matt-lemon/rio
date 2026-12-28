@@ -2,6 +2,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from work_memory import WorkJournal
 
@@ -30,7 +31,8 @@ class JournalTests(unittest.TestCase):
         return self.j.record(r,authorized_project=r["project"])
     def test_persistent_new_session(self):
         with self.db:self.put(receipt())
-        with sqlite3.connect(self.path) as db:
+        # Exit the transaction before closing the connection for tearDown.
+        with closing(sqlite3.connect(self.path)) as db, db:
             result=WorkJournal(db).recall("폴백",authorized_project="rio")
             self.assertIn("보호 대상 투영",result.render())
             self.assertIn("git_commit:"+"a"*40,result.render())
@@ -87,7 +89,7 @@ class JournalTests(unittest.TestCase):
             self.j.enqueue(authorized_project="rio",task_id=r["task_id"],event_seq=1,task_revision=1)
         self.assertEqual(self.j.pending(authorized_project="rio"),(("recall-fix",1,1),))
         # Crash/restart before processing: pending event remains.
-        with sqlite3.connect(self.path) as resumed:
+        with closing(sqlite3.connect(self.path)) as resumed, resumed:
             j=WorkJournal(resumed)
             self.assertEqual(len(j.pending(authorized_project="rio")),1)
             with resumed:

@@ -741,6 +741,20 @@ pub mod dialogue {
             }
         }
         #[test]
+        fn access_token_separator_matches_python_dot() {
+            for s in [
+                "access-token",
+                "accesséTOKEN",
+                "access🔑token",
+                "access\rtoken",
+            ] {
+                assert!(sensitive(s), "{s:?}");
+            }
+            for s in ["access", "access\ntoken", "accessééTOKEN"] {
+                assert!(!sensitive(s), "{s:?}");
+            }
+        }
+        #[test]
         fn rejects_duplicate_unknown_and_invalid_utf8() {
             for raw in [
                 r#"{"decision":{"version":true,"kind":"reply","message":"ok"},"schema":null}"#,
@@ -781,13 +795,13 @@ pub mod lifecycle {
     pub const MAX_INPUT: usize = 16 * 1024;
     const MAX_COUNTER: u64 = i64::MAX as u64;
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
     enum State {
         Queued, Running, Paused, WaitingInput, Unknown, Completed, Failed, Cancelled,
     }
 
-    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     struct Snapshot {
         id: String,
@@ -813,6 +827,33 @@ pub mod lifecycle {
     #[derive(Debug, Deserialize)]
     #[serde(rename_all = "snake_case")]
     enum Action { Claim, Stop, StopResult, Steer, Resume, Finish, Recover, Wake }
+
+    // Only the Core classifies authenticated receipts and pending approval
+    // requests. Neither arbitrary SQL nor adapter/model text crosses this wire.
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+    enum StopTarget { Paused, Cancelled }
+
+    impl StopTarget {
+        fn state(self) -> State {
+            match self { Self::Paused => State::Paused, Self::Cancelled => State::Cancelled }
+        }
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+    enum Decision {
+        Claim {},
+        Stop { target: StopTarget, withdrawal_pending: bool },
+        StopResult { target: StopTarget, revoked: bool },
+        Steer {},
+        ResumeReady {},
+        ResumeStatus { status: String },
+        ResumeFailure {},
+        Finish { outcome: State },
+        Recover {},
+        Wake { outcome: State },
+    }
 
     #[derive(Debug, PartialEq, Eq, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -844,11 +885,45 @@ pub mod lifecycle {
     #[derive(Debug, Deserialize)]
     #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
     enum Request {
+        Plan { before: Snapshot, executor: u64, decision: Decision },
         Transition { action: Action, before: Snapshot, after: Snapshot, executor: u64 },
         Claim { current: Snapshot, claim: Snapshot, project: String, executor: u64,
                 running: bool, revision: bool },
         Idempotency { old: Binding, new: Binding },
         Outbox { task: Snapshot, event: FinishEvent, outbox: Outbox },
+    }
+
+    fn plan(decision: Decision, before: &Snapshot, executor: u64) -> Option<Snapshot> {
+        use State::*;
+        let (action, state) = match decision {
+            Decision::Claim {} => (Action::Claim, Running),
+            Decision::Stop { target, withdrawal_pending } =>
+                (Action::Stop, if withdrawal_pending { Unknown } else { target.state() }),
+            Decision::StopResult { target, revoked } =>
+                (Action::StopResult, if revoked { target.state() } else { Unknown }),
+            Decision::Steer {} => (Action::Steer, Queued),
+            Decision::ResumeReady {} => (Action::Resume, Queued),
+            Decision::ResumeStatus { status } => (Action::Resume, match status.as_str() {
+                "PREPARED" | "IN_FLIGHT" | "UNKNOWN" | "DISPATCHED" => Unknown,
+                "FAILED" => Failed,
+                "CANCELLED" | "REJECTED" | "NEED_INPUT" | "PREVIEW" | "UNAVAILABLE" => WaitingInput,
+                _ => return None,
+            }),
+            Decision::ResumeFailure {} => (Action::Resume, Failed),
+            Decision::Finish { outcome } => (Action::Finish, outcome),
+            Decision::Recover {} => (Action::Recover, Paused),
+            Decision::Wake { outcome } => (Action::Wake, outcome),
+        };
+        let mut after = before.clone();
+        after.state = state;
+        if matches!(action, Action::Claim) {
+            after.owner_token = executor;
+            after.fence = before.fence.checked_add(1)?;
+        }
+        if matches!(action, Action::Stop | Action::Steer) {
+            after.revision = before.revision.checked_add(1)?;
+        }
+        transition(action, before, &after, executor).then_some(after)
     }
 
     fn transition(action: Action, b: &Snapshot, a: &Snapshot, executor: u64) -> bool {
@@ -879,10 +954,17 @@ pub mod lifecycle {
     #[derive(Serialize)]
     struct Response { ok: bool, allowed: bool, input_sha256: String }
 
+    #[derive(Serialize)]
+    struct PlanResponse { ok: bool, after: Option<Snapshot>, input_sha256: String }
+
     pub fn execute(input: &[u8]) -> Result<Vec<u8>, ContractError> {
         if input.len() > MAX_INPUT { return Err(ContractError("INVALID_LIFECYCLE")); }
         let req: Request = serde_json::from_slice(input).map_err(|_| ContractError("INVALID_LIFECYCLE"))?;
         let allowed = match req {
+            Request::Plan { before, executor, decision } => return serde_json::to_vec(&PlanResponse {
+                ok: true, after: plan(decision, &before, executor),
+                input_sha256: format!("{:x}", Sha256::digest(input)),
+            }).map_err(|_| ContractError("INVALID_LIFECYCLE")),
             Request::Transition { action, before, after, executor } =>
                 transition(action, &before, &after, executor),
             Request::Claim { current, claim, project, executor, running, revision } =>
@@ -943,6 +1025,51 @@ pub mod lifecycle {
             assert!(execute(br#"{"kind":"idempotency","old":{},"new":{}}"#).is_err());
             assert!(execute(br#"{"kind":"claim","kind":"claim"}"#).is_err());
             assert!(execute(&vec![b' '; MAX_INPUT + 1]).is_err());
+        }
+
+        #[test]
+        fn plans_bind_withdrawal_and_reject_stale_finish() {
+            let running = row(State::Running, 3, 4, 5);
+            let stopped = plan(
+                Decision::Stop {
+                    target: StopTarget::Cancelled,
+                    withdrawal_pending: true,
+                },
+                &running,
+                3,
+            )
+            .unwrap();
+            assert_eq!(stopped, row(State::Unknown, 3, 4, 6));
+            assert_eq!(
+                plan(
+                    Decision::StopResult {
+                        target: StopTarget::Cancelled,
+                        revoked: false,
+                    },
+                    &stopped,
+                    3,
+                ),
+                Some(row(State::Unknown, 3, 4, 6))
+            );
+            assert!(plan(Decision::Finish { outcome: State::Completed }, &stopped, 3).is_none());
+            assert!(plan(Decision::Finish { outcome: State::Completed }, &running, 4).is_none());
+            assert!(plan(Decision::Recover {}, &running, 4).is_some());
+            assert!(plan(Decision::Claim {}, &row(State::Queued, 0, MAX_COUNTER, 0), 3).is_none());
+        }
+
+        #[test]
+        fn plan_wire_binds_input_and_rejects_unexpected_observations() {
+            let request = serde_json::json!({
+                "kind": "plan", "executor": 3, "before": row(State::Paused, 3, 1, 2),
+                "decision": {"action": "resume_status", "status": "DISPATCHED"}
+            });
+            let wire = serde_json::to_vec(&request).unwrap();
+            let reply: serde_json::Value = serde_json::from_slice(&execute(&wire).unwrap()).unwrap();
+            assert_eq!(reply["after"], serde_json::json!(row(State::Unknown, 3, 1, 2)));
+            assert_eq!(reply["input_sha256"], format!("{:x}", Sha256::digest(&wire)));
+            let mut malformed = request;
+            malformed["decision"] = serde_json::json!({"action": "resume_ready", "status": "DISPATCHED"});
+            assert!(execute(&serde_json::to_vec(&malformed).unwrap()).is_err());
         }
     }
 }

@@ -1,51 +1,58 @@
 """Private durable task/session ledger. Summaries never carry execution authority."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import os
-import fcntl
-from pathlib import Path
 import sqlite3
-import stat
 import threading
 import time
 import uuid
 
 import json
 from .types import encoded, fingerprint, safe_text
-from .lifecycle import snapshot, require_claim, require_transition
-
-
-def private_directory(path):
-    path = Path(path).absolute()
-    if any(p.is_symlink() for p in [path, *path.parents]):
-        raise ValueError('STATE_SYMLINK')
-    path.mkdir(parents=True, mode=0o700, exist_ok=True)
-    info = path.stat()
-    if info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise ValueError('PRIVATE_STATE_REQUIRED')
-    return path
+from .lifecycle import (snapshot, require_claim, preflight_native_transition, select_transition,
+                        windows_lifecycle_pipe)
+from .platform_state import exclusive_lock, prepare_database, private_directory, state_root
 
 
 class Store:
-    def __init__(self, root, clock=time.time, project=None):
-        self.root = private_directory(root)
+    def __init__(self, root, clock=time.time, project=None, *, lifecycle='python', windows_stdio=False):
+        if lifecycle not in ('python', 'shadow', 'rust'):
+            raise ValueError('INVALID_LIFECYCLE_MODE')
+        if windows_stdio and (os.name != 'nt' or lifecycle not in {'python', 'rust'}):
+            raise ValueError('INVALID_LIFECYCLE_MODE')
+        self.lifecycle = lifecycle
         self.clock = clock
         self.project = self._project_id(project)
-        path = self.root / 'core.sqlite3'
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
-                raise ValueError('PRIVATE_DATABASE_REQUIRED')
-        finally:
-            os.close(fd)
         self.lock = threading.RLock()
         self.executor_token = None
-        self.db = sqlite3.connect(path, timeout=10, check_same_thread=False, isolation_level=None)
+        with ExitStack() as resource:
+            if windows_stdio:
+                # Reuse the same continuously pinned root for service lock and
+                # Store. Nothing accepts a caller-supplied "already checked" path.
+                self.root = resource.enter_context(state_root(root))
+                resource.enter_context(exclusive_lock(self.root/'service.lock', blocking=False))
+            self.lifecycle_pipe = windows_lifecycle_pipe(lifecycle)
+            if self.lifecycle_pipe is not None:
+                resource.callback(self.lifecycle_pipe.close)
+            if lifecycle != 'python':
+                preflight_native_transition(self.lifecycle_pipe)
+            if not windows_stdio:
+                self.root = resource.enter_context(state_root(root))
+            prepare_database(self.root)
+            self.db = sqlite3.connect(self.root/'core.sqlite3', timeout=10, check_same_thread=False,
+                                      isolation_level=None)
+            resource.callback(self.db.close)
+            self._initialize(windows_stdio)
+            self._resources = resource.pop_all()
+
+    def _initialize(self, windows_stdio):
         self.db.row_factory = sqlite3.Row
-        self.db.executescript('''
-          PRAGMA journal_mode=WAL;
+        if os.name == 'nt':
+            self.db.execute('PRAGMA synchronous=FULL')
+            if self.db.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
+                raise ValueError('WINDOWS_WAL_REQUIRED')
+        schema = '''
           CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,messages TEXT NOT NULL,
             summary TEXT NOT NULL DEFAULT '',browser TEXT NOT NULL DEFAULT '{}',
             scope TEXT NOT NULL DEFAULT '',updated REAL NOT NULL);
@@ -67,9 +74,17 @@ class Store:
           CREATE TABLE IF NOT EXISTS call_phases(seq INTEGER PRIMARY KEY AUTOINCREMENT,
             call_id TEXT NOT NULL,phase TEXT NOT NULL,state TEXT,source TEXT NOT NULL,
             owner_token INTEGER NOT NULL,fence INTEGER NOT NULL,created REAL NOT NULL);
-        ''')
+        '''
+        if not windows_stdio:
+            self.db.executescript('PRAGMA journal_mode=WAL;\n' + schema)
         from work_memory import SCHEMA as WORK_MEMORY_SCHEMA, OUTBOX_MIGRATION
-        self.db.executescript(WORK_MEMORY_SCHEMA)
+        if windows_stdio:
+            # WAL was verified above. Group the unchanged startup DDL so a
+            # fresh FULL-synchronous database needs one durable DDL commit,
+            # not one per table/index. A failure closes and rolls back the DB.
+            self.db.executescript('BEGIN IMMEDIATE;\n' + schema + '\n' + WORK_MEMORY_SCHEMA + '\nCOMMIT;')
+        else:
+            self.db.executescript(WORK_MEMORY_SCHEMA)
         # Additive migration: retain all old calls, IDs, results and events.
         with self.transaction() as db:
             # Old calls have neither a recorded dispatch revision nor a coding
@@ -105,6 +120,7 @@ class Store:
                 'CREATE INDEX IF NOT EXISTS tasks_project_updated ON tasks(project,updated)',
                 'CREATE INDEX IF NOT EXISTS calls_task_created ON calls(task_id,created)',
                 'CREATE INDEX IF NOT EXISTS calls_state ON calls(state)',
+                "CREATE INDEX IF NOT EXISTS work_memory_ready_order ON work_memory_outbox_v1(event_seq,project,next_attempt) WHERE state='PENDING'",
                 'CREATE INDEX IF NOT EXISTS call_phases_call_seq ON call_phases(call_id,seq)',
                 'CREATE INDEX IF NOT EXISTS interests_task_created ON interests(task_id,created)',
                 'CREATE INDEX IF NOT EXISTS interests_unchecked ON interests(created,task_id) WHERE excluded=0 AND checked=0',
@@ -118,12 +134,8 @@ class Store:
     @contextmanager
     def dispatch_lock(self):
         """Takeover waits for a live adapter boundary; process death releases it."""
-        fd = os.open(self.root/'dispatch.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        with exclusive_lock(self.root/'dispatch.lock'):
             yield
-        finally:
-            os.close(fd)
 
     def activate_executor(self):
         if self.executor_token is not None:
@@ -159,12 +171,12 @@ class Store:
         if row is None or self.executor_token is None:
             raise ValueError('TASK_FENCED')
         require_claim(snapshot(row), claim_snapshot, self.project, self.executor_token,
-                      running, revision)
+                      running, revision, self.lifecycle_pipe)
 
-    def transition_task_db(self, db, before, operation, state, **fields):
+    def transition_task_db(self, db, before, operation, state, *, observation=None, **fields):
         """CAS lifecycle and metadata in the existing caller transaction.
 
-        Native code validates the transition, never writes SQLite or dispatches.
+        The selected backend constructs the transition, never writes SQLite or dispatches.
         The old row is scope-bound and the committed row is verified before
         allowing the caller to write events/receipts in the same transaction.
         """
@@ -173,13 +185,11 @@ class Store:
         old = snapshot(before)
         if old['project'] != self.project or self.executor_token is None:
             raise ValueError('TASK_FENCED')
-        after = dict(old, state=state)
-        if operation == 'claim':
-            after['owner_token'] = self.executor_token
-            after['fence'] += 1
-        elif operation in {'stop', 'steer'}:
-            after['revision'] += 1
-        require_transition(operation, old, after, self.executor_token)
+        if self.lifecycle != 'python' and db.execute('SELECT 1 FROM sessions WHERE id=? AND project!=?',
+                                                      (old['session_id'], self.project)).fetchone():
+            raise ValueError('SESSION_PROJECT_MISMATCH')
+        after = select_transition(self.lifecycle, operation, old, state, self.executor_token,
+                                  observation, self.lifecycle_pipe)
         update = {**fields, 'state': after['state'], 'revision': after['revision'],
                   'owner_token': after['owner_token'], 'fence': after['fence'],
                   'updated': self.clock()}
@@ -241,18 +251,26 @@ class Store:
             raise ValueError('INVALID_PROJECT')
         return raw
 
-    def session(self, ident, *, enrich_legacy=True):
-        row = self.row('SELECT * FROM sessions WHERE id=?', (ident,))
+    def _ensure_session_row(self, ident, query):
+        row = self.row(query, (ident,))
         if not row:
             with self.transaction() as db:
                 db.execute('INSERT OR IGNORE INTO sessions(id,messages,updated,project,summary_version) VALUES(?,?,?,?,1)', (ident, '[]', self.clock(), self.project))
-            row = self.row('SELECT * FROM sessions WHERE id=?', (ident,))
+            row = self.row(query, (ident,))
         if row['project'] != self.project:
             raise ValueError('SESSION_PROJECT_MISMATCH')
+        return row
+
+    def session_project(self, ident):
+        # Same binding and create-on-first-use rules, without reading private
+        # context or re-deriving legacy tags on authority-only paths.
+        return self._ensure_session_row(ident, 'SELECT project FROM sessions WHERE id=?')['project']
+
+    def session(self, ident, *, enrich_legacy=True):
+        row = self._ensure_session_row(ident, 'SELECT * FROM sessions WHERE id=?')
         messages = json.loads(row['messages'])
         if not enrich_legacy:
-            # Polls need the same session/project check, but never consume the
-            # conversational history. Avoid repeating legacy proof scans.
+            # Callers that only use browser/scope data need no legacy proof scan.
             return {**row, 'messages': messages, 'browser': json.loads(row['browser'])}
         # Upgrade-time legacy messages may lack a work tag. The authoritative
         # task/event history can identify work which later produced tool calls.
@@ -304,6 +322,8 @@ class Store:
             else:
                 tag = turn_tag(text, scope, role='user', previous_tag=previous_tag)
             scope = next_nas_scope(scope, text)
+        elif reply_tag is not None:
+            tag = str(reply_tag)
         else:
             # Pair the reply with the oldest unanswered user turn. Queued
             # requests can place another user turn after the one being answered.
@@ -319,8 +339,8 @@ class Store:
                     pending.append(str(item_tag or ''))
                 elif item.get('role') == 'assistant' and pending:
                     pending.pop(0)
-            tag = str(reply_tag) if reply_tag is not None else (pending[0] if pending else '')
-            if reply_tag is None and not tag and messages and isinstance(messages[-1], dict) and messages[-1].get('role') == 'user':
+            tag = pending[0] if pending else ''
+            if not tag and messages and isinstance(messages[-1], dict) and messages[-1].get('role') == 'user':
                 tag = previous_tag
         if role == 'assistant' and tag == 'work' and task_id:
             for previous in messages:
@@ -482,4 +502,4 @@ class Store:
 
     def close(self):
         with self.lock:
-            self.db.close()
+            self._resources.close()

@@ -36,6 +36,8 @@ The Gate is an evidence-policy interface, not a universal authorization firewall
 ## Offline quick start
 
 Linux / Python 3.12 is the release-preview reference environment. No model, API key, GPU, Docker, personal NAS, browser session or appliance is required.
+The product label is **Rio v0.2**. Run `python main.py --version` to read it
+without loading application settings or starting an execution route.
 
 ```sh
 python3 -m venv .venv
@@ -53,6 +55,10 @@ python -m pytest -q tests/test_execution_ipc.py::test_actual_process_death_retai
 ```
 
 This tests SIGKILL/recovery and no second dispatch in the mock backend. It does not demonstrate physical-device control or a global exactly-once guarantee.
+
+For Windows or POSIX, see the [independent Core preview](docs/standalone-core.md)
+for a local stdio-only execution lane. It does not connect to a model, home
+device, or activation service.
 
 ## Dike approval preview
 
@@ -122,4 +128,4 @@ The release gate keeps existing core tests and the existing dependency license c
 
 The execution design references [Chat On Steroids at 6d2b98a](https://github.com/totec448-spec/chat-on-steroids/tree/6d2b98a61b2125a4bbfff744cc47dd81ea0bedc9/src/main). The Python implementation does not port its Electron/ChatGPT automation or account integration. [Provenance and credits](docs/release/v0.1-third-party-provenance.md) distinguish design references, actual upstream derivatives and dependency terms.
 
-Source version: **v0.2.0-preview** under GPL-3.0-only. [Changes, usage and limits](docs/release/v0.2.0-preview.md). This version does not approve deployment or physical-device control. The prior published preview remains available as [v0.1.0-architecture-preview](https://github.com/Matt-lemon/rio/releases/tag/v0.1.0-architecture-preview).
+Product: **Rio v0.2**. Source preview: **v0.2.0-preview** under GPL-3.0-only. [Changes, usage and limits](docs/release/v0.2.0-preview.md). This version does not approve deployment or physical-device control. The prior published preview remains available as [v0.1.0-architecture-preview](https://github.com/Matt-lemon/rio/releases/tag/v0.1.0-architecture-preview).

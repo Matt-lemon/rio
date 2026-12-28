@@ -136,6 +136,10 @@ def receipt_id_from_key(project: str, task_id: str, event_seq: int) -> str:
 # local stdin/stdout only. Once selected, native failures are never silently
 # retried through another implementation or a model.
 def verify_native_binary() -> Path:
+    # The POSIX verifier is not permission to launch a Windows binary after
+    # its file and ancestor handles have been dropped.
+    if os.name == 'nt':
+        raise ValueError('Windows Rust work contract requires a pinned command')
     import stat
     binary = Path(os.getenv("RIO_WORK_CONTRACT_RUST_BIN", ""))
     if not binary.is_absolute() or not binary.is_file() or not os.access(binary, os.X_OK):
@@ -159,22 +163,33 @@ def verify_native_binary() -> Path:
     return binary
 
 
+@contextmanager
+def _work_contract_command():
+    if os.name == 'nt':
+        from core.execution.windows_state import lifecycle_executable
+        with lifecycle_executable(os.getenv('RIO_WORK_CONTRACT_RUST_BIN', ''),
+                                  os.getenv('RIO_WORK_CONTRACT_RUST_SHA256', '')) as config:
+            yield config
+    else:
+        yield verify_native_binary(), '/', {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
+
+
 def _rust_request(request: dict) -> dict:
     import subprocess
 
-    binary = verify_native_binary()
     try:
-        wire = json.dumps(request, ensure_ascii=False, allow_nan=False,
-                          separators=(",", ":")).encode("utf-8")
-    except (TypeError, ValueError, UnicodeError) as exc:
-        raise ValueError("invalid work contract input") from exc
-    if len(wire) > 65_536:
-        raise ValueError("work contract input exceeds limit")
-    try:
-        result = subprocess.run(
-            [str(binary)], input=wire, capture_output=True, timeout=3,
-            check=False, cwd="/", env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
-        )
+        # This is the receipt/proof one-shot protocol, not --lifecycle-v1.
+        # Keep the Windows executable and its parents pinned until exit.
+        with _work_contract_command() as (binary, cwd, env):
+            try:
+                wire = json.dumps(request, ensure_ascii=False, allow_nan=False,
+                                  separators=(",", ":")).encode("utf-8")
+            except (TypeError, ValueError, UnicodeError) as exc:
+                raise ValueError("invalid work contract input") from exc
+            if len(wire) > 65_536:
+                raise ValueError("work contract input exceeds limit")
+            result = subprocess.run([str(binary)], input=wire, capture_output=True,
+                                    timeout=3, check=False, cwd=cwd, env=env)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ValueError("Rust work contract unavailable") from exc
     if result.returncode != 0 or len(result.stdout) > 131_072:

@@ -30,6 +30,24 @@ def runtime(monkeypatch):
     return module
 
 
+def test_product_version_does_not_select_an_execution_route(runtime, monkeypatch, capsys):
+    from core.execution import client
+
+    monkeypatch.setattr(client, 'enabled', Mock(side_effect=AssertionError('Core selected')))
+    monkeypatch.setattr(runtime, '_run_chat', Mock(side_effect=AssertionError('chat started')))
+    monkeypatch.setenv('RIO_PRODUCT_VERSION', 'v9.9')
+    with pytest.raises(SystemExit) as exit_info:
+        runtime.main(['--version'])
+    assert exit_info.value.code == 0
+    assert capsys.readouterr().out == 'Rio v0.2\n'
+
+
+def test_clean_runtime_status_shows_product_version_without_model_probe(runtime, monkeypatch, capsys):
+    monkeypatch.setattr(runtime, 'get_loaded_models', Mock(side_effect=AssertionError('model probed')))
+    runtime.print_status('', probe_models=False)
+    assert '=== Rio v0.2 Clean Runtime ===' in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("evidence, needed", [
     ("code", "코드"), ("screen", "화면"), ("file", "파일"),
     ("device_info", "모델명"), ("memory", "기록"), (None, "자료"), ("other", "자료"),

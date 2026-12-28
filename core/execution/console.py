@@ -13,6 +13,7 @@ import uuid
 
 from .client import CoreClient
 from .lifecycle import STATES
+from core.product_version import PRODUCT_VERSION
 from core.state_lock import private_file_lock
 from core.terminal_input import multiline_slash_commands, normalize_user_input
 
@@ -314,7 +315,7 @@ def run(voice, *, client=None, read_input=None, one_shot=None, approval_client=N
     active, busy, voice_ready = None, False, False
     last_heartbeat = 0
     if one_shot is None:
-        print('리오 실행 코어에 연결했어. /tasks · /pause · /resume · /cancel · /suggestions · /interests · /exit')
+        print(f'리오 {PRODUCT_VERSION} 실행 코어에 연결했어. /tasks · /pause · /resume · /cancel · /suggestions · /interests · /exit')
         for pending in opened['pending']:
             print('저장된 작업:', pending['id'], pending['state'], task_label(pending['request'],80))
         def reader():

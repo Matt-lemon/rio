@@ -64,4 +64,8 @@ does not become a test event on upgrade.
 Python owns SQLite migrations, task/outbox transactions and revalidation. Rust
 is a local, separately built binary; public packaging defaults to Python and
 never builds or downloads it during startup. No real deployment is claimed.
-The optional dialogue and lifecycle shadow checks are also validation only.
+Dialogue shadow remains validation only. Separately, `RIO_LIFECYCLE_MODE`
+selects Python (default), a shadow comparison, or a Rust transition plan;
+Python/SQLite still commits the transition and any related event or outbox row.
+The [independent Core](../../docs/standalone-core.md) documents the Windows
+stdio helper, digest requirement, and recovery boundary.

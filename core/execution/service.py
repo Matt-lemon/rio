@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -12,11 +12,16 @@ import socket
 import socketserver
 import stat
 import struct
+import sys
 import threading
 import time
 import uuid
 
+from core.product_version import PRODUCT_VERSION
+
 from .engine import Task
+from .lifecycle import lifecycle_mode
+from .platform_state import exclusive_lock, state_root
 from .proactive import Suggestions
 from .store import Store, private_directory
 from .types import encoded, source_revision
@@ -56,9 +61,9 @@ class Application:
         if op not in fields or set(data) - {'op'} - fields[op]:
             raise ValueError('PUBLIC_OPERATION_FORBIDDEN')
         if op == 'health':
-            return {'ready': self.store.executor_valid(), 'version': 1, 'automatic_build': False, 'direct_docker': False,
-                    'process_uid': os.geteuid(),
-                    'docker_socket_access': os.access('/var/run/docker.sock', os.R_OK | os.W_OK),
+            return {'ready': self.store.executor_valid() and not self.task.stopping.is_set(), 'version': 1, 'automatic_build': False, 'direct_docker': False,
+                    'process_uid': os.geteuid() if os.name != 'nt' else None,
+                    'docker_socket_access': os.name != 'nt' and os.access('/var/run/docker.sock', os.R_OK | os.W_OK),
                     'isolation_audit':getattr(self,'isolation_audit',None),
                     'executor_token': self.task.executor_token,
                     'source_revision': self.source_revision}
@@ -78,11 +83,9 @@ class Application:
             session = uuid.uuid4().hex
         if not isinstance(session, str) or not re.fullmatch(r'[a-f0-9]{32}', session):
             raise ValueError('INVALID_SESSION')
-        # The pollers discard conversational context; the session/project
-        # check still applies on every call, including empty event pages.
-        self.store.session(session, enrich_legacy=op not in {
-            'task.events', 'session.presence', 'session.detach', 'suggestions.claim',
-        })
+        # These operations require session authority, not a reconstruction of
+        # dialogue history. The check includes empty polls and create-on-use.
+        project = self.store.session_project(session)
         if op == 'session.open':
             pending = self.store.rows("SELECT id,state,request FROM tasks WHERE session_id=? AND project=? AND state NOT IN ('COMPLETED','FAILED','CANCELLED') ORDER BY created DESC LIMIT 10", (session,self.store.project))
             cursor = self.store.row('SELECT COALESCE(MAX(seq),0) AS n FROM events WHERE session_id=?', (session,))['n']
@@ -98,7 +101,6 @@ class Application:
         if op == 'work.recipe':
             from work_memory import WorkJournal
             from .recipes import lookup, render
-            project = str(self.store.session(session).get('project') or self.store.project)
             with WorkJournal.read_from_store(self.store) as journal:
                 result = lookup(journal, self.task.catalog, project=project,
                                 receipt_id=data.get('receipt_id'), now=self.store.clock())
@@ -109,7 +111,6 @@ class Application:
             history = data.get('history', False)
             if not isinstance(query, str) or len(query) > 400 or type(history) is not bool:
                 raise ValueError('INVALID_WORK_QUERY')
-            project = str(self.store.session(session).get('project') or self.store.project)
             with WorkJournal.read_from_store(self.store) as journal:
                 result = journal.recall(
                     query, authorized_project=project, include_history=history,
@@ -181,12 +182,50 @@ class Application:
         raise ValueError('INVALID_REQUEST')
 
 
-class CoreServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    daemon_threads = True
-    block_on_close = False
+class LocalApplication(Application):
+    """Explicit standalone IPC policy; disabled capabilities never reach adapters."""
+
+    def dispatch(self, data):
+        op = data.get('op') if isinstance(data, dict) else None
+        if op == 'health' and set(data) == {'op'}:
+            return {'ready': self.store.executor_valid() and not self.task.stopping.is_set(),
+                    'version': 1, 'executor_token': self.task.executor_token,
+                    'source_revision': self.source_revision, 'transport': 'stdio',
+                    'profile': 'standalone', 'lifecycle': self.store.lifecycle,
+                    'direct_docker': False, 'automatic_build': False}
+        if not isinstance(op, str) or op not in {
+            'catalog.list', 'catalog.describe', 'session.open', 'session.clear',
+            'task.submit', 'task.status', 'task.pause', 'task.resume', 'task.cancel',
+            'task.steer', 'task.events', 'tool.status', 'tool.history', 'work.recall', 'work.recipe',
+        }:
+            raise ValueError('PUBLIC_OPERATION_FORBIDDEN')
+        return super().dispatch(data)
+
+
+REQUEST_LIMIT = 65536
+RESPONSE_LIMIT = 524288
+
+
+def _error_frame(error):
+    code = str(error) if isinstance(error, ValueError) and re.fullmatch('[A-Z_]{1,80}', str(error)) else 'REQUEST_FAILED'
+    return (encoded({'ok': False, 'code': code}) + '\n').encode()
+
+
+def response_frame(dispatch, raw):
+    try:
+        if len(raw) > REQUEST_LIMIT or not raw.endswith(b'\n'):
+            raise ValueError('REQUEST_LIMIT')
+        frame = (encoded({'ok': True, 'result': dispatch(json.loads(raw))}) + '\n').encode()
+        if len(frame) > RESPONSE_LIMIT:
+            raise ValueError('RESPONSE_LIMIT')
+        return frame
+    except Exception as error:
+        return _error_frame(error)
 
 
 def serve(root, path, *, application=None, proactive=True, peer_uid=None):
+    if os.name == 'nt':
+        raise ValueError('WINDOWS_CORE_REQUIRES_STDIO')
     os.umask(0o077)
     root = private_directory(root)
     path = Path(path)
@@ -197,9 +236,16 @@ def serve(root, path, *, application=None, proactive=True, peer_uid=None):
         info=path.parent.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode&0o022:
             raise ValueError('PEER_DIRECTORY_UNSAFE')
-    lock_fd = os.open(root/'service.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    store = application.store if application else Store(root)
+    with exclusive_lock(root/'service.lock', blocking=False):
+        _serve_unix(root, path, application, proactive, peer_uid)
+
+
+def _serve_unix(root, path, application, proactive, peer_uid):
+    class CoreServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+        block_on_close = False
+
+    store = application.store if application else Store(root, lifecycle=lifecycle_mode())
     app = application or Application(store)
     store.interrupted()
     if path.exists() or path.is_symlink():
@@ -222,18 +268,11 @@ def serve(root, path, *, application=None, proactive=True, peer_uid=None):
                     _, uid, _ = struct.unpack('3i', self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
                     if uid != (os.getuid() if peer_uid is None else peer_uid):
                         raise ValueError('LOCAL_OWNER_REQUIRED')
-                raw = self.rfile.readline(65537)
-                if len(raw) > 65536 or not raw.endswith(b'\n'):
-                    raise ValueError('REQUEST_LIMIT')
-                result = app.dispatch(json.loads(raw))
-                response = {'ok': True, 'result': result}
-                if len(encoded(response).encode()) > 524288:
-                    raise ValueError('RESPONSE_LIMIT')
+                frame = response_frame(app.dispatch, self.rfile.readline(REQUEST_LIMIT+1))
             except Exception as error:
-                code = str(error) if isinstance(error, ValueError) and re.fullmatch('[A-Z_]{1,80}', str(error)) else 'REQUEST_FAILED'
-                response = {'ok': False, 'code': code}
+                frame = _error_frame(error)
             try:
-                self.wfile.write((encoded(response) + '\n').encode())
+                self.wfile.write(frame)
             except OSError:
                 pass
 
@@ -272,16 +311,65 @@ def serve(root, path, *, application=None, proactive=True, peer_uid=None):
         worker.join(timeout=2)
         if not worker.is_alive() and (watcher is None or not watcher.is_alive()):
             store.close()
-        os.close(lock_fd)
 
 
-def main():
+def serve_stdio(root, reader, writer):
+    """Same Core and ledger; only the owner's inherited stdin/stdout handles.
+
+    There is no listener, world-accessible endpoint, network bind or Bridge
+    fallback. A supervising client can re-open the same explicit state root.
+    """
+    from .standalone import local_task
+
+    if os.name == 'nt':
+        from .windows_state import require_stdio_handles
+        require_stdio_handles(reader, writer)
+    mode = lifecycle_mode()
+    windows_python_stdio = os.name == 'nt' and mode == 'python'
+    windows_stdio = windows_python_stdio or (os.name == 'nt' and mode == 'rust')
+    with ExitStack() as stack:
+        if not windows_stdio:
+            root = stack.enter_context(state_root(root))
+            stack.enter_context(exclusive_lock(root/'service.lock', blocking=False))
+        store = Store(root, lifecycle=mode, windows_stdio=windows_stdio)
+        stack.callback(store.close)
+        task = local_task(store, ready_idle_publication=windows_stdio,
+                          pace_legacy_audit=windows_python_stdio)
+        app = LocalApplication(store, task, Suggestions(store, search=lambda *args: []))
+        store.interrupted()
+        worker = threading.Thread(target=app.task.loop, daemon=True)
+        worker.start()
+        try:
+            while raw := reader.readline(REQUEST_LIMIT+1):
+                writer.write(response_frame(app.dispatch, raw))
+                writer.flush()
+                if len(raw) > REQUEST_LIMIT or not raw.endswith(b'\n'):
+                    break  # do not interpret the tail as a new IPC request
+        except (BrokenPipeError, KeyboardInterrupt):
+            pass
+        finally:
+            app.task.stopping.set()
+            app.task.wake.set()
+            worker.join()  # no external adapter; keep the lock until local writes finish
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('--state', type=Path, default=Path.home()/'.local/state/rio/core')
+    parser.add_argument('--version', action='version', version=f'Rio {PRODUCT_VERSION}')
+    parser.add_argument('--state', type=Path)
     parser.add_argument('--socket', type=Path)
+    parser.add_argument('--stdio', action='store_true', help='standalone local Core, inherited JSON pipes only')
     parser.add_argument('--no-proactive', action='store_true')
-    args = parser.parse_args()
-    serve(args.state, args.socket or args.state/'service.sock', proactive=not args.no_proactive)
+    args = parser.parse_args(argv)
+    if args.stdio:
+        if args.state is None or args.socket is not None:
+            parser.error('--stdio requires explicit --state and does not accept --socket')
+        serve_stdio(args.state, sys.stdin.buffer, sys.stdout.buffer)
+    elif os.name == 'nt':
+        parser.error('Windows independent Core requires --stdio --state <absolute private NTFS path>')
+    else:
+        root = args.state or Path.home()/'.local/state/rio/core'
+        serve(root, args.socket or root/'service.sock', proactive=not args.no_proactive)
 
 
 if __name__ == '__main__':
