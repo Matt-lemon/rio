@@ -50,8 +50,8 @@ def test_home_page_renders_product_label_without_device_access():
     HomeWebHandler.do_GET(handler)
     status, body, content_type = handler.respond.call_args.args
     assert status == 200 and content_type == "text/html; charset=utf-8"
-    assert "<title>리오 v0.2 · 집</title>" in body.decode("utf-8")
-    assert b"RIO v0.2<span>" in body
+    assert "<title>리오 v0.2.1 · 집</title>" in body.decode("utf-8")
+    assert b"RIO v0.2.1<span>" in body
     assert b"{{RIO_PRODUCT_VERSION}}" not in body
     assert handler.respond.call_args.kwargs == {"session": True}
     assert not handler.server.mock_calls

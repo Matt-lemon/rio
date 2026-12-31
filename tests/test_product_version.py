@@ -30,7 +30,7 @@ def test_standalone_version_ignores_broken_settings(version_only_source, monkeyp
 
     result = subprocess.run([sys.executable, '-B', '-E', '-S', 'main.py', '--version'],
                             cwd=version_only_source, capture_output=True, text=True, timeout=10)
-    assert (result.returncode, result.stdout, result.stderr) == (0, 'Rio v0.2\n', '')
+    assert (result.returncode, result.stdout, result.stderr) == (0, 'Rio v0.2.1\n', '')
 
 
 @pytest.mark.parametrize('mode', ['normal', 'combined', 'import'])
@@ -55,4 +55,4 @@ def test_standalone_core_product_query_exits_without_serving_or_opening_state(mo
     with pytest.raises(SystemExit) as exit_info:
         service.main(['--stdio', '--version'])
     assert exit_info.value.code == 0
-    assert capsys.readouterr().out == 'Rio v0.2\n'
+    assert capsys.readouterr().out == 'Rio v0.2.1\n'

@@ -75,6 +75,8 @@ def retrieve_memory(
 
 
 def build_memory_block(memories: list[dict[str, Any]]) -> str:
+    memories = [item for item in memories if isinstance(item, dict)
+                and isinstance(item.get("content"), str) and item["content"].strip()]
     available = bool(memories)
 
     parts = [
@@ -91,9 +93,7 @@ def build_memory_block(memories: list[dict[str, Any]]) -> str:
         parts.append("")
         parts.append("### memory_context")
         for item in memories:
-            content = str(item.get("content", "")).strip()
-            if not content:
-                continue
+            content = item["content"].strip()
 
             key = str(item.get("key") or "").strip()
             score = item.get("score")

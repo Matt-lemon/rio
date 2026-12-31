@@ -57,10 +57,23 @@ def test_release_marker_uses_only_the_archived_product_label(packager, tmp_path,
     monkeypatch.setenv('RIO_PRODUCT_VERSION', 'v9.9')
     target = packager.source_release(commit)
     marker = json.loads((target/'RELEASE.json').read_bytes())
-    assert marker == ({'commit': commit, 'files': len(sources), 'product_version': 'v0.2'}
+    assert marker == ({'commit': commit, 'files': len(sources), 'product_version': 'v0.2.1'}
                       if versioned else {'commit': commit, 'files': len(sources)})
 
 
 def test_packager_rejects_computed_product_label(packager):
     with pytest.raises(ValueError, match='PRODUCT_VERSION_LITERAL_REQUIRED'):
         packager.archived_product_version(b"PRODUCT_VERSION = 'v' + '0.2'\n")
+
+
+@pytest.mark.parametrize('label', ['v0.2', 'v0.2.1'])
+def test_archived_literal_accepts_legacy_and_patch_versions(packager, label):
+    source = f'PRODUCT_VERSION = {label!r}\n'.encode('ascii')
+    assert packager.archived_product_version(source) == label
+
+
+@pytest.mark.parametrize('label', ['v0.2.', 'v0.2.1.2', 'v0.2.1-preview', 'v.0.2.1', 'v0.2.1 '])
+def test_archived_literal_rejects_malformed_product_versions(packager, label):
+    source = f'PRODUCT_VERSION = {label!r}\n'.encode('ascii')
+    with pytest.raises(ValueError, match='PRODUCT_VERSION_LITERAL_REQUIRED'):
+        packager.archived_product_version(source)

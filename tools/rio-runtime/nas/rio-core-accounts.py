@@ -221,7 +221,7 @@ def archived_product_version(source):
     if len(statements) == 1 and isinstance(node := statements[0], ast.Assign):
         if (len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
                 and node.targets[0].id == 'PRODUCT_VERSION' and isinstance(node.value, ast.Constant)
-                and isinstance(node.value.value, str) and re.fullmatch(r'v[0-9]+\.[0-9]+', node.value.value)):
+                and isinstance(node.value.value, str) and re.fullmatch(r'v[0-9]+\.[0-9]+(?:\.[0-9]+)?', node.value.value)):
             return node.value.value
     raise ValueError('PRODUCT_VERSION_LITERAL_REQUIRED')
 

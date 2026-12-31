@@ -68,7 +68,7 @@ def test_reconnect_shows_offline_completion_once_as_text_and_saves_cursor(tmp_pa
     commands = iter(['/status', '/exit'])
     assert console.run(voice, client=Client(), read_input=lambda: next(commands))
     output = capsys.readouterr().out
-    assert '리오 v0.2 실행 코어에 연결했어.' in output
+    assert '리오 v0.2.1 실행 코어에 연결했어.' in output
     assert '접속을 끊은 동안 완료된 결과' in output
     assert json.loads(path.read_text())['cursor'] == 9
     voice.feed.assert_not_called()

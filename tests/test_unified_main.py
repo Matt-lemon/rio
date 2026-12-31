@@ -39,13 +39,13 @@ def test_product_version_does_not_select_an_execution_route(runtime, monkeypatch
     with pytest.raises(SystemExit) as exit_info:
         runtime.main(['--version'])
     assert exit_info.value.code == 0
-    assert capsys.readouterr().out == 'Rio v0.2\n'
+    assert capsys.readouterr().out == 'Rio v0.2.1\n'
 
 
 def test_clean_runtime_status_shows_product_version_without_model_probe(runtime, monkeypatch, capsys):
     monkeypatch.setattr(runtime, 'get_loaded_models', Mock(side_effect=AssertionError('model probed')))
     runtime.print_status('', probe_models=False)
-    assert '=== Rio v0.2 Clean Runtime ===' in capsys.readouterr().out
+    assert '=== Rio v0.2.1 Clean Runtime ===' in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("evidence, needed", [

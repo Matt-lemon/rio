@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import time
 from pathlib import Path
@@ -117,17 +118,20 @@ class NasMemoryClient:
         filtered: list[dict[str, Any]] = []
 
         for item in results:
-            if not isinstance(item, dict):
+            if (not isinstance(item, dict) or not isinstance(item.get("content"), str)
+                    or not item["content"].strip()):
                 continue
 
             raw_score = item.get("score", item.get("_score", 0.0))
 
+            if isinstance(raw_score, bool):
+                continue
             try:
                 score = float(raw_score)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
 
-            if score < min_score:
+            if not math.isfinite(score) or score < min_score:
                 continue
 
             normalized = dict(item)

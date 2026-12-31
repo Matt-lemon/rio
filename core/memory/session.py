@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -72,16 +73,19 @@ class SessionStore:
         archive_dir.mkdir(parents=True, exist_ok=True)
 
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        archive_path = archive_dir / f"session_{stamp}.json"
-
-        archive_path.write_text(
-            json.dumps(
-                messages,
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
+        # Exclusive names preserve two archives made in the same second.
+        archive_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=archive_dir,
+                prefix=f"session_{stamp}_", suffix=".json", delete=False,
+            ) as stream:
+                archive_path = Path(stream.name)
+                json.dump(messages, stream, ensure_ascii=False, indent=2)
+        except BaseException:
+            if archive_path is not None:
+                archive_path.unlink(missing_ok=True)
+            raise
 
         self.clear()
 
